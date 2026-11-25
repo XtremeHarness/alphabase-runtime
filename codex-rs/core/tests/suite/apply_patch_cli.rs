@@ -1509,8 +1509,14 @@ async fn apply_patch_cli_can_use_exec_command_output_as_patch_input() -> Result<
     Ok(())
 }
 
+#[test_case::test_case(false, None; "uninterrupted")]
+#[test_case::test_case(true, None; "unrelated_item_completes")]
+#[test_case::test_case(true, Some("patch-item"); "item_id_only_interleaved")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn apply_patch_custom_tool_streaming_emits_updated_changes() -> Result<()> {
+async fn apply_patch_custom_tool_streaming_emits_updated_changes(
+    interleaved: bool,
+    source: Option<&str>,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let harness = apply_patch_harness_with(|builder| {
@@ -1526,6 +1532,9 @@ async fn apply_patch_custom_tool_streaming_emits_updated_changes() -> Result<()>
     let codex = test.codex.clone();
     let call_id = "apply-patch-streaming";
     let patch = "*** Begin Patch\n*** Add File: streamed.txt\n+hello\n+world\n*** End Patch";
+    let unrelated = interleaved
+        .then(|| ev_assistant_message("other-item", "Preparing the file."))
+        .into_iter();
     mount_sse_sequence(
         harness.server(),
         vec![
@@ -1535,6 +1544,7 @@ async fn apply_patch_custom_tool_streaming_emits_updated_changes() -> Result<()>
                     "type": "response.output_item.added",
                     "item": {
                         "type": "custom_tool_call",
+                        "id": source,
                         "call_id": call_id,
                         "name": "apply_patch",
                         "input": "",
@@ -1542,22 +1552,30 @@ async fn apply_patch_custom_tool_streaming_emits_updated_changes() -> Result<()>
                 }),
                 json!({
                     "type": "response.custom_tool_call_input.delta",
-                    "call_id": call_id,
+                    "item_id": source,
+                    "call_id": source.is_none().then_some(call_id),
                     "delta": "*** Begin Patch\n",
                 }),
+            ]
+            .into_iter()
+            .chain(unrelated)
+            .chain([
                 json!({
                     "type": "response.custom_tool_call_input.delta",
-                    "call_id": call_id,
+                    "item_id": source,
+                    "call_id": source.is_none().then_some(call_id),
                     "delta": "*** Add File: streamed.txt\n+hello",
                 }),
                 json!({
                     "type": "response.custom_tool_call_input.delta",
-                    "call_id": call_id,
+                    "item_id": source,
+                    "call_id": source.is_none().then_some(call_id),
                     "delta": "\n+world\n*** End Patch",
                 }),
                 ev_apply_patch_custom_tool_call(call_id, patch),
                 ev_completed("resp-1"),
-            ]),
+            ])
+            .collect()),
             sse(vec![
                 ev_assistant_message("msg-1", "done"),
                 ev_completed("resp-2"),
@@ -1609,6 +1627,104 @@ async fn apply_patch_custom_tool_streaming_emits_updated_changes() -> Result<()>
     assert_eq!(
         harness.read_file_text("streamed.txt").await?,
         "hello\nworld\n"
+    );
+    Ok(())
+}
+
+enum StreamIdentity {
+    Assigned,
+    Missing,
+    Ambiguous,
+    Learned,
+}
+
+#[test_case(StreamIdentity::Assigned; "wire_item_id")]
+#[test_case(StreamIdentity::Missing; "missing_wire_item_id")]
+#[test_case(StreamIdentity::Ambiguous; "ambiguous_wire_item_id")]
+#[test_case(StreamIdentity::Learned; "learned_wire_item_id")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn function_tool_streaming_routes_item_only_deltas(identity: StreamIdentity) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let harness = apply_patch_harness().await?;
+    let codex = harness.test().codex.clone();
+    let call_id = "function-stream";
+    let arguments = serde_json::to_string(&json!({ "cmd": "echo function-stream" }))?;
+    let middle = arguments.len() / 2;
+    let chunks = [&arguments[..middle], &arguments[middle..]];
+    let source = matches!(identity, StreamIdentity::Assigned).then_some("function-item");
+    let ambiguous = matches!(identity, StreamIdentity::Ambiguous);
+    let learned = matches!(identity, StreamIdentity::Learned);
+    let other = || {
+        json!({
+            "type": "response.output_item.added",
+            "item": { "type": "function_call", "call_id": "other-call",
+                "name": "exec_command", "arguments": "" },
+        })
+    };
+    mount_sse_sequence(
+        harness.server(),
+        vec![
+            sse(vec![
+                ev_response_created("resp-1"),
+                json!({
+                    "type": "response.output_item.added",
+                    "item": { "type": "function_call", "id": source,
+                        "call_id": call_id, "name": "exec_command", "arguments": "" },
+                }),
+            ]
+            .into_iter()
+            .chain(ambiguous.then(other))
+            .chain([
+                json!({ "type": "response.function_call_arguments.delta",
+                    "item_id": "function-item", "call_id": learned.then_some(call_id), "delta": chunks[0] }),
+            ])
+            .chain(learned.then(other))
+            .chain([
+                ev_assistant_message("other-item", "Preparing the command."),
+                json!({ "type": "response.function_call_arguments.delta",
+                    "item_id": "function-item", "delta": chunks[1] }),
+                ev_function_call(call_id, "exec_command", &arguments),
+            ])
+            .chain((ambiguous || learned).then(|| ev_function_call("other-call", "exec_command", &arguments)))
+            .chain([ev_completed("resp-1")])
+            .collect()),
+            sse(vec![
+                ev_assistant_message("msg-1", "done"),
+                ev_completed("resp-2"),
+            ]),
+        ],
+    )
+    .await;
+    submit_without_wait(&harness, "run the command").await?;
+    let mut deltas = Vec::new();
+    wait_for_event(&codex, |event| match event {
+        EventMsg::ToolCallInputDelta(delta) => {
+            deltas.push((
+                delta.item_id.clone(),
+                delta.tool.clone(),
+                delta.delta.clone(),
+            ));
+            false
+        }
+        EventMsg::TurnComplete(_) => true,
+        _ => false,
+    })
+    .await;
+    assert_eq!(
+        deltas,
+        if ambiguous {
+            Vec::new()
+        } else {
+            chunks
+                .map(|chunk| {
+                    (
+                        call_id.to_string(),
+                        "exec_command".to_string(),
+                        chunk.to_string(),
+                    )
+                })
+                .to_vec()
+        }
     );
     Ok(())
 }

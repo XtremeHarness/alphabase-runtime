@@ -2301,11 +2301,13 @@ async fn try_run_sampling_request(
     let mut needs_follow_up = false;
     let mut last_agent_message: Option<String> = None;
     let mut active_item: Option<TurnItem> = None;
-    let mut active_tool_argument_diff_consumer: Option<(
+    let mut active_tool_argument_diff_consumers: HashMap<
         String,
         Box<dyn ToolArgumentDiffConsumer>,
-    )> = None;
-    let mut active_tool_input: Option<(String, String)> = None;
+    > = HashMap::new();
+    // Responses may interleave argument chunks and completions from several calls.
+    // Retain both wire identities until that particular call completes.
+    let mut active_tool_inputs: HashMap<String, (Option<String>, String)> = HashMap::new();
     let mut should_emit_turn_diff = false;
     let mut should_emit_token_count = false;
     const MAX_ANALYTICS_TOOL_CALL_IDS_PER_RESPONSE: usize = 256;
@@ -2390,12 +2392,16 @@ async fn try_run_sampling_request(
                         analytics_tool_call_ids.push(call_id.to_string());
                     }
                 }
-                if let Some((_, mut consumer)) = active_tool_argument_diff_consumer.take()
-                    && let Ok(Some(event)) = consumer.finish()
+                if let ResponseItem::FunctionCall { call_id, .. }
+                | ResponseItem::CustomToolCall { call_id, .. } = &item
                 {
-                    sess.send_event(&turn_context, event).await;
+                    if let Some(mut consumer) = active_tool_argument_diff_consumers.remove(call_id)
+                        && let Ok(Some(event)) = consumer.finish()
+                    {
+                        sess.send_event(&turn_context, event).await;
+                    }
+                    active_tool_inputs.remove(call_id);
                 }
-                active_tool_input = None;
                 let previously_active_item = active_item.take();
                 let previously_streamed_item = if active_item_is_streaming_to_client {
                     previously_active_item
@@ -2485,6 +2491,10 @@ async fn try_run_sampling_request(
                 }
             }
             ResponseEvent::OutputItemAdded(mut item) => {
+                let source = item
+                    .id()
+                    .filter(|id| !id.is_empty())
+                    .map(ToString::to_string);
                 assign_missing_streamed_response_item_id(&mut item, /*active_item*/ None);
                 if let ResponseItem::CustomToolCall {
                     call_id,
@@ -2494,10 +2504,10 @@ async fn try_run_sampling_request(
                 } = &item
                 {
                     let tool_name = ToolName::new(namespace.clone(), name.as_str());
-                    active_tool_argument_diff_consumer = tool_runtime
-                        .create_diff_consumer(&tool_name)
-                        .map(|consumer| (call_id.clone(), consumer));
-                    active_tool_input = Some((call_id.clone(), tool_name.to_string()));
+                    if let Some(consumer) = tool_runtime.create_diff_consumer(&tool_name) {
+                        active_tool_argument_diff_consumers.insert(call_id.clone(), consumer);
+                    }
+                    active_tool_inputs.insert(call_id.clone(), (source, tool_name.to_string()));
                 } else if let ResponseItem::FunctionCall {
                     call_id,
                     name,
@@ -2505,11 +2515,13 @@ async fn try_run_sampling_request(
                     ..
                 } = &item
                 {
-                    active_tool_argument_diff_consumer = None;
-                    active_tool_input = Some((
+                    active_tool_inputs.insert(
                         call_id.clone(),
-                        ToolName::new(namespace.clone(), name.as_str()).to_string(),
-                    ));
+                        (
+                            source,
+                            ToolName::new(namespace.clone(), name.as_str()).to_string(),
+                        ),
+                    );
                 }
                 if let Some(turn_item) = handle_non_tool_response_item(
                     sess.as_ref(),
@@ -2707,14 +2719,43 @@ async fn try_run_sampling_request(
                 }
             }
             ResponseEvent::ToolCallInputDelta {
-                item_id: _,
+                item_id,
                 call_id,
                 delta,
             } => {
-                if let Some((active_call_id, tool)) = active_tool_input.as_ref()
-                    && call_id
-                        .as_ref()
-                        .is_none_or(|call_id| call_id == active_call_id)
+                if let Some(call_id) = call_id.as_ref()
+                    && item_id != *call_id
+                    && let Some((source, _)) = active_tool_inputs.get_mut(call_id)
+                    && source.is_none()
+                {
+                    *source = Some(item_id.clone());
+                }
+                let key = call_id.or_else(|| {
+                    active_tool_inputs
+                        .iter()
+                        .find(|(call_id, (source, _))| {
+                            source.as_deref() == Some(item_id.as_str())
+                                || call_id.as_str() == item_id.as_str()
+                        })
+                        .map(|(call_id, _)| call_id.clone())
+                        .or_else(|| {
+                            // Older streams omit the item's ID on added. Bind its
+                            // first delta only when one unidentified call exists;
+                            // never guess between interleaved unidentified calls.
+                            let mut pending = active_tool_inputs
+                                .iter_mut()
+                                .filter(|(_, (source, _))| source.is_none());
+                            let (call_id, (source, _)) = pending.next()?;
+                            if pending.next().is_some() {
+                                return None;
+                            }
+                            *source = Some(item_id.clone());
+                            Some(call_id.clone())
+                        })
+                });
+                if let Some((active_call_id, (_, tool))) = key
+                    .as_ref()
+                    .and_then(|call_id| active_tool_inputs.get_key_value(call_id))
                 {
                     sess.send_event(
                         &turn_context,
@@ -2729,19 +2770,16 @@ async fn try_run_sampling_request(
                         ),
                     )
                     .await;
-                }
-                if let Some((active_call_id, consumer)) =
-                    active_tool_argument_diff_consumer.as_mut()
-                    && call_id
-                        .as_ref()
-                        .is_none_or(|call_id| call_id == active_call_id)
-                    && let Some(event) = consumer.consume_diff(
-                        turn_context.as_ref(),
-                        call_id.unwrap_or_else(|| active_call_id.clone()),
-                        &delta,
-                    )
-                {
-                    sess.send_event(&turn_context, event).await;
+                    if let Some(consumer) =
+                        active_tool_argument_diff_consumers.get_mut(active_call_id)
+                        && let Some(event) = consumer.consume_diff(
+                            turn_context.as_ref(),
+                            active_call_id.clone(),
+                            &delta,
+                        )
+                    {
+                        sess.send_event(&turn_context, event).await;
+                    }
                 }
             }
             ResponseEvent::ReasoningSummaryDelta {
