@@ -2177,6 +2177,165 @@ async fn context_limit_recovers_once_without_emitting_a_visible_turn_error() {
     );
 }
 
+/// Body-scope allowance: each size rejection that follows an accepted request
+/// lowers the learned ceiling, so the turn compacts and continues instead of
+/// failing on the second rejection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn body_after_prefix_turn_survives_repeated_size_rejections() {
+    skip_if_no_network!();
+
+    let server = start_mock_server().await;
+    let rejected = || {
+        sse_failed(
+            "too-large",
+            "context_length_exceeded",
+            CONTEXT_LIMIT_MESSAGE,
+        )
+    };
+    let summary = |id: &str| {
+        sse(vec![
+            ev_assistant_message(id, AUTO_SUMMARY_TEXT),
+            ev_completed_with_tokens(id, /*total_tokens*/ 100),
+        ])
+    };
+    let step = |id: &str, input_tokens: i64| {
+        sse(vec![
+            ev_function_call(id, DUMMY_FUNCTION_NAME, "{}"),
+            ev_completed_with_usage(id, input_tokens, /*output_tokens*/ 5),
+        ])
+    };
+    let requests = mount_sse_sequence(
+        &server,
+        vec![
+            // Window one grows from a 10K prefix to 50K, then is refused.
+            step("call-1", 10_000),
+            step("call-2", 50_000),
+            rejected(),
+            summary("compact-1"),
+            // Window two is held to 50K and is refused after 30K.
+            step("call-3", 8_000),
+            step("call-4", 30_000),
+            rejected(),
+            summary("compact-2"),
+            sse(vec![
+                ev_assistant_message("answer", FINAL_REPLY),
+                ev_completed_with_usage(
+                    "r-final", /*input_tokens*/ 3_000, /*output_tokens*/ 5,
+                ),
+            ]),
+        ],
+    )
+    .await;
+
+    let mut model_provider = non_openai_model_provider(&server);
+    model_provider.stream_max_retries = Some(0);
+    let codex = test_codex()
+        .with_config(move |config| {
+            config.model_provider = model_provider;
+            set_test_compact_prompt(config);
+            config.model_context_window = Some(200_000);
+            config.model_auto_compact_token_limit = Some(100_000);
+            config.model_auto_compact_token_limit_scope =
+                AutoCompactTokenLimitScope::BodyAfterPrefix;
+        })
+        .build(&server)
+        .await
+        .expect("build codex")
+        .codex;
+
+    codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "keep going through rejections".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await
+        .expect("submit user input");
+
+    loop {
+        match codex.next_event().await.expect("next event").msg {
+            EventMsg::Error(error) => panic!("repeated recovery leaked a visible error: {error:?}"),
+            EventMsg::TurnComplete(_) => break,
+            _ => {}
+        }
+    }
+
+    let requests = requests.requests();
+    assert_eq!(
+        requests.len(),
+        9,
+        "expected two rejected samples, each followed by compaction and a retry"
+    );
+    for index in [3, 7] {
+        assert!(
+            body_contains_text(
+                &requests[index].body_json().to_string(),
+                SUMMARIZATION_PROMPT
+            ),
+            "request {index} should be the compaction that follows a rejection"
+        );
+    }
+}
+
+/// A rejection of the first request in a fresh window teaches nothing smaller
+/// to try, so the second one ends the turn instead of looping.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn body_after_prefix_turn_stops_when_a_fresh_window_is_rejected() {
+    skip_if_no_network!();
+
+    let server = start_mock_server().await;
+    let rejected = || {
+        sse_failed(
+            "too-large",
+            "context_length_exceeded",
+            CONTEXT_LIMIT_MESSAGE,
+        )
+    };
+    // The mock verifies that exactly these three responses are consumed, so a
+    // further retry would fail the test.
+    let responses = vec![
+        rejected(),
+        sse(vec![
+            ev_assistant_message("compact", AUTO_SUMMARY_TEXT),
+            ev_completed_with_tokens("compact", /*total_tokens*/ 100),
+        ]),
+        rejected(),
+    ];
+    let requests = mount_sse_sequence(&server, responses).await;
+
+    let mut model_provider = non_openai_model_provider(&server);
+    model_provider.stream_max_retries = Some(0);
+    let codex = test_codex()
+        .with_config(move |config| {
+            config.model_provider = model_provider;
+            set_test_compact_prompt(config);
+            config.model_context_window = Some(200_000);
+            config.model_auto_compact_token_limit = Some(100_000);
+            config.model_auto_compact_token_limit_scope =
+                AutoCompactTokenLimitScope::BodyAfterPrefix;
+        })
+        .build(&server)
+        .await
+        .expect("build codex")
+        .codex;
+
+    codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "nothing fits".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await
+        .expect("submit user input");
+
+    wait_for_event(&codex, |ev| matches!(ev, EventMsg::Error(_))).await;
+    wait_for_event(&codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
+
+    assert_eq!(
+        requests.requests().len(),
+        3,
+        "expected rejected sample, compaction, and one rejected retry before the turn ends"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_compact_runs_after_resume_when_token_usage_is_over_limit() {
     skip_if_no_network!();

@@ -1290,6 +1290,14 @@ impl Session {
         state.auto_compact_window_snapshot()
     }
 
+    pub(crate) async fn auto_compact_window_snapshot_for(
+        &self,
+        model: &str,
+    ) -> AutoCompactWindowSnapshot {
+        let state = self.state.lock().await;
+        state.auto_compact_window_snapshot_for(model)
+    }
+
     pub(crate) async fn estimated_tokens_after_last_model_generated_item(&self) -> i64 {
         let state = self.state.lock().await;
         state
@@ -4119,6 +4127,63 @@ impl Session {
             window_number,
             context_window_id,
         )
+    }
+
+    /// The provider refused a request for size. For a window whose size the
+    /// provider never declared, learn a lower ceiling from what it had accepted.
+    /// Returns whether one was learned.
+    pub(crate) async fn learn_context_ceiling_from_rejection(
+        &self,
+        turn_context: &TurnContext,
+    ) -> bool {
+        if !matches!(
+            turn_context.config.model_auto_compact_token_limit_scope,
+            AutoCompactTokenLimitScope::BodyAfterPrefix
+        ) {
+            return false;
+        }
+        let model = context_window::evidence_model(
+            turn_context.config.as_ref(),
+            turn_context.model_info().as_ref(),
+        );
+        let mut state = self.state.lock().await;
+        state.learn_auto_compact_ceiling_from_rejection(&model)
+    }
+
+    /// The provider answered a sampling request of this size. Summary requests
+    /// are not recorded: they are not what the next window will send.
+    pub(crate) async fn record_accepted_sampling_input(
+        &self,
+        turn_context: &TurnContext,
+        token_usage: Option<&TokenUsage>,
+    ) {
+        let Some(token_usage) = token_usage else {
+            return;
+        };
+        if !matches!(
+            turn_context.config.model_auto_compact_token_limit_scope,
+            AutoCompactTokenLimitScope::BodyAfterPrefix
+        ) {
+            return;
+        }
+        let model = context_window::evidence_model(
+            turn_context.config.as_ref(),
+            turn_context.model_info().as_ref(),
+        );
+        let mut state = self.state.lock().await;
+        state.record_auto_compact_window_accepted_input(&model, token_usage.input_tokens);
+    }
+
+    /// Ceiling a size rejection taught for the model this turn samples with.
+    pub(crate) async fn learned_context_ceiling(&self, turn_context: &TurnContext) -> Option<i64> {
+        let model = context_window::evidence_model(
+            turn_context.config.as_ref(),
+            turn_context.model_info().as_ref(),
+        );
+        let state = self.state.lock().await;
+        state
+            .auto_compact_window_snapshot_for(&model)
+            .learned_ceiling_tokens
     }
 
     pub(crate) async fn advance_auto_compact_window(&self) -> (u64, AutoCompactWindowIds) {

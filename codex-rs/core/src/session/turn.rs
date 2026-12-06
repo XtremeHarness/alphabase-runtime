@@ -284,7 +284,7 @@ pub(crate) async fn run_turn(
 
     let mut last_agent_message: Option<String> = None;
     let mut stop_hook_active = false;
-    let mut capacity_recovered = false;
+    let mut capacity_recoveries: u32 = 0;
     // Although from the perspective of codex.rs, TurnDiffTracker has the lifecycle of a Task which contains
     // many turns, from the perspective of the user, it is a single turn.
     let turn_diff_tracker = Arc::new(tokio::sync::Mutex::new(
@@ -583,11 +583,22 @@ pub(crate) async fn run_turn(
                 sess.send_event(&turn_context, event).await;
                 break;
             }
-            Err(e)
-                if matches!(e.details(), CodexErrorDetails::ContextWindowExceeded)
-                    && !capacity_recovered =>
-            {
-                capacity_recovered = true;
+            Err(e) if matches!(e.details(), CodexErrorDetails::ContextWindowExceeded) => {
+                let learned_lower_ceiling = sess
+                    .learn_context_ceiling_from_rejection(turn_context.as_ref())
+                    .await;
+                if !capacity_recovery_allowed(capacity_recoveries, learned_lower_ceiling) {
+                    info!("Turn error: {e:#}");
+                    let error = e.to_codex_protocol_error();
+                    sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone())
+                        .await;
+                    sess.track_turn_codex_error(turn_context.as_ref(), &e);
+                    let event = EventMsg::Error(e.to_error_event(/*message_prefix*/ None));
+                    sess.send_event(&turn_context, event).await;
+                    // let the user continue the conversation
+                    break;
+                }
+                capacity_recoveries += 1;
                 sess.set_total_tokens_full(&turn_context).await;
                 run_auto_compact(
                     &sess,
@@ -619,6 +630,41 @@ pub(crate) async fn run_turn(
     }
 
     Ok(last_agent_message)
+}
+
+/// Most size rejections one turn recovers from before it reports the error.
+const MAX_CAPACITY_RECOVERIES_PER_TURN: u32 = 6;
+
+/// The first size rejection in a turn is always recovered by compacting. A
+/// later one is recovered only when it taught a lower ceiling, so each further
+/// attempt runs against a smaller window instead of repeating the same request.
+fn capacity_recovery_allowed(recoveries: u32, learned_lower_ceiling: bool) -> bool {
+    recoveries == 0 || (learned_lower_ceiling && recoveries < MAX_CAPACITY_RECOVERIES_PER_TURN)
+}
+
+#[cfg(test)]
+mod capacity_recovery_tests {
+    use super::MAX_CAPACITY_RECOVERIES_PER_TURN;
+    use super::capacity_recovery_allowed;
+
+    #[test]
+    fn first_rejection_recovers_and_later_ones_need_a_lower_ceiling() {
+        assert!(capacity_recovery_allowed(0, false));
+        assert!(capacity_recovery_allowed(0, true));
+        // The same request refused again, with nothing learned: report it.
+        assert!(!capacity_recovery_allowed(1, false));
+        // A lower ceiling was learned: compact and try again against it.
+        assert!(capacity_recovery_allowed(1, true));
+        assert!(capacity_recovery_allowed(
+            MAX_CAPACITY_RECOVERIES_PER_TURN - 1,
+            true
+        ));
+        // Bounded: a turn cannot loop on rejections without end.
+        assert!(!capacity_recovery_allowed(
+            MAX_CAPACITY_RECOVERIES_PER_TURN,
+            true
+        ));
+    }
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -2670,6 +2716,8 @@ async fn try_run_sampling_request(
                     usage_metadata.as_ref(),
                 )
                 .await;
+                sess.record_accepted_sampling_input(&turn_context, token_usage.as_ref())
+                    .await;
                 let budget_result = sess
                     .record_token_usage_info(&turn_context, token_usage.as_ref())
                     .await;

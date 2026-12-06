@@ -123,6 +123,8 @@ async fn replace_history_clears_auto_compact_window_prefill() {
         state.auto_compact_window_snapshot(),
         AutoCompactWindowSnapshot {
             prefill_input_tokens: None,
+            learned_ceiling_tokens: None,
+            proven_total_tokens: None,
         }
     );
 }

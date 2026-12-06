@@ -399,11 +399,19 @@ async fn run_compact_task_inner_impl(
         new_history =
             insert_initial_context_before_last_real_user_or_summary(new_history, initial_context);
     }
+    // A ceiling learned from a size rejection bounds the tail like the model's
+    // own window, so the request that opens the next window fits under it.
+    let learned_ceiling = sess.learned_context_ceiling(turn_context.as_ref()).await;
+    let model_window = turn_context.model_context_window().unwrap_or(0);
+    let model_limit = turn_context
+        .model_info()
+        .auto_compact_token_limit()
+        .unwrap_or(i64::MAX);
     let tail = protected_tail(
         before.annotated_items(),
         tail_budget(
-            turn_context.model_context_window().unwrap_or(0),
-            turn_context.model_info().auto_compact_token_limit().unwrap_or(i64::MAX),
+            learned_ceiling.map_or(model_window, |ceiling| model_window.min(ceiling)),
+            learned_ceiling.map_or(model_limit, |ceiling| model_limit.min(ceiling)),
             active_before,
             before.annotated_items(),
             &new_history,

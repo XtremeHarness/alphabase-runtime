@@ -216,6 +216,26 @@ impl SessionState {
             .ensure_server_observed_prefill_from_usage(usage);
     }
 
+    pub(crate) fn record_auto_compact_window_accepted_input(
+        &mut self,
+        model: &str,
+        input_tokens: i64,
+    ) {
+        self.auto_compact_window
+            .record_accepted_input(model, input_tokens);
+    }
+
+    pub(crate) fn learn_auto_compact_ceiling_from_rejection(&mut self, model: &str) -> bool {
+        self.auto_compact_window.learn_ceiling_from_rejection(model)
+    }
+
+    pub(crate) fn auto_compact_window_snapshot_for(
+        &self,
+        model: &str,
+    ) -> AutoCompactWindowSnapshot {
+        self.auto_compact_window.snapshot_for(Some(model))
+    }
+
     pub(crate) fn set_auto_compact_window_estimated_prefill(&mut self, tokens: i64) {
         self.auto_compact_window.set_estimated_prefill(tokens);
     }
