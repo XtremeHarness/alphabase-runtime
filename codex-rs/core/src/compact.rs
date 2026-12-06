@@ -276,6 +276,10 @@ async fn run_compact_task_inner_impl(
         .await;
     let initial_input_for_turn: ResponseInputItem = ResponseInputItem::from(input);
 
+    // What the turn held when compaction began: the source of the protected
+    // tail and of the measured size of the fixed prompt.
+    let before = sess.clone_history().await;
+    let active_before = sess.get_total_token_usage().await;
     let mut history = sess.clone_history().await;
     history.record_items(
         &[initial_input_for_turn.into()],
@@ -394,6 +398,20 @@ async fn run_compact_task_inner_impl(
     if !initial_context.is_empty() {
         new_history =
             insert_initial_context_before_last_real_user_or_summary(new_history, initial_context);
+    }
+    let tail = protected_tail(
+        before.annotated_items(),
+        tail_budget(
+            turn_context.model_context_window().unwrap_or(0),
+            turn_context.model_info().auto_compact_token_limit().unwrap_or(i64::MAX),
+            active_before,
+            before.annotated_items(),
+            &new_history,
+        ),
+    );
+    if !tail.is_empty() {
+        tracing::info!(items = tail.len(), "compaction kept the newest items of the window verbatim");
+        new_history.extend(tail);
     }
     let reference_context_item = match initial_context_injection {
         InitialContextInjection::DoNotInject => None,
@@ -665,6 +683,82 @@ pub(crate) fn insert_initial_context_before_last_real_user_or_summary(
     }
 
     compacted_history
+}
+
+/// Share of the model window kept verbatim after a summary: one tenth, from
+/// 2K to 25K tokens and never more than a fifth of the window.
+const TAIL_WINDOW_DIVISOR: i64 = 10;
+const TAIL_MIN_TOKENS: i64 = 2_000;
+const TAIL_MAX_TOKENS: i64 = 25_000;
+
+/// Tokens of the current window to keep verbatim after a summary.
+///
+/// A summary keeps the user's messages and its own text. The tool calls the
+/// model just made, and their results, are what it needs to take the next
+/// step without repeating them. The tail is bounded by the window and by
+/// half the room left under the compaction limit once the instructions, the
+/// tools and the compacted history are sent again, so the history that
+/// follows a summary cannot itself reach the limit. The fixed part is the
+/// measured size of the last request less the history it carried.
+pub(crate) fn tail_budget(
+    window: i64,
+    limit: i64,
+    active_before: i64,
+    before: &[ResponseItemEnvelope],
+    compacted: &[ResponseItemEnvelope],
+) -> i64 {
+    if window <= 0 {
+        return 0;
+    }
+    let scaled = (window / TAIL_WINDOW_DIVISOR)
+        .clamp(TAIL_MIN_TOKENS, TAIL_MAX_TOKENS)
+        .min(window / 5);
+    let estimate = |items: &[ResponseItemEnvelope]| -> i64 {
+        items
+            .iter()
+            .map(|envelope| estimate_item_token_count(&envelope.item))
+            .sum()
+    };
+    let fixed = active_before.saturating_sub(estimate(before)).max(0);
+    let room = limit.saturating_sub(fixed.saturating_add(estimate(compacted)));
+    scaled.min(room / 2).max(0)
+}
+
+fn tool_output(item: &ResponseItem) -> bool {
+    matches!(
+        item,
+        ResponseItem::FunctionCallOutput { .. }
+            | ResponseItem::CustomToolCallOutput { .. }
+            | ResponseItem::ToolSearchOutput { .. }
+    )
+}
+
+/// The newest items of the current window, within `budget` tokens. The window
+/// starts after the last user-role item: the request, or the previous summary.
+/// A call is never kept without its result: the span never begins on a result.
+pub(crate) fn protected_tail(items: &[ResponseItemEnvelope], budget: i64) -> Vec<ResponseItemEnvelope> {
+    if budget <= 0 {
+        return Vec::new();
+    }
+    let start = items
+        .iter()
+        .rposition(|envelope| matches!(&envelope.item, ResponseItem::Message { role, .. } if role == "user"))
+        .map_or(0, |index| index + 1);
+    let window = &items[start..];
+    let mut used = 0i64;
+    let mut first = window.len();
+    for (index, envelope) in window.iter().enumerate().rev() {
+        let tokens = estimate_item_token_count(&envelope.item);
+        if used.saturating_add(tokens) > budget {
+            break;
+        }
+        used = used.saturating_add(tokens);
+        first = index;
+    }
+    while first < window.len() && tool_output(&window[first].item) {
+        first += 1;
+    }
+    window[first..].to_vec()
 }
 
 pub(crate) fn build_compacted_history(

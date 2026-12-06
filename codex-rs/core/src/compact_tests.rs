@@ -794,3 +794,78 @@ fn insert_initial_context_before_last_real_user_or_summary_keeps_compaction_last
     ];
     assert_eq!(refreshed, expected);
 }
+
+fn tail_item(value: serde_json::Value) -> ResponseItemEnvelope {
+    ResponseItemEnvelope::new(serde_json::from_value::<ResponseItem>(value).expect("response item"))
+}
+
+fn tail_window() -> Vec<ResponseItemEnvelope> {
+    let call = |id: &str| {
+        tail_item(serde_json::json!({
+            "type": "function_call", "name": "read", "arguments": "{\"filePath\":\"a.txt\"}", "call_id": id
+        }))
+    };
+    let output = |id: &str, size: usize| {
+        tail_item(serde_json::json!({ "type": "function_call_output", "call_id": id, "output": "x".repeat(size) }))
+    };
+    vec![
+        tail_item(serde_json::json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "earlier request" }] })),
+        call("old"),
+        output("old", 4_000),
+        tail_item(serde_json::json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "current request" }] })),
+        call("first"),
+        output("first", 8_000),
+        call("second"),
+        output("second", 400),
+        tail_item(serde_json::json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Next I will edit the file." }] })),
+    ]
+}
+
+fn call_ids(items: &[ResponseItemEnvelope]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|envelope| match &envelope.item {
+            ResponseItem::FunctionCall { call_id, .. } => Some(format!("call:{call_id}")),
+            ResponseItem::FunctionCallOutput { call_id, .. } => call_id.clone().map(|id| format!("output:{id}")),
+            ResponseItem::Message { role, .. } => Some(role.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn protected_tail_keeps_whole_recent_rounds_of_the_current_window() {
+    let items = tail_window();
+    // Room for everything after the current request.
+    assert_eq!(
+        call_ids(&protected_tail(&items, 100_000)),
+        vec!["call:first", "output:first", "call:second", "output:second", "assistant"]
+    );
+    // Room for the newest round only: the large earlier result is left out, and
+    // the span does not begin on a result whose call was dropped.
+    assert_eq!(
+        call_ids(&protected_tail(&items, 400)),
+        vec!["call:second", "output:second", "assistant"]
+    );
+    // No room: nothing is kept.
+    assert!(protected_tail(&items, 0).is_empty());
+    assert!(protected_tail(&items, 10).is_empty() || call_ids(&protected_tail(&items, 10)) == vec!["assistant"]);
+}
+
+#[test]
+fn tail_budget_scales_with_the_window_and_leaves_room_under_the_limit() {
+    let items = tail_window();
+    // A large cloud window with plenty of room: a tenth of the window, at most 25K.
+    assert_eq!(tail_budget(272_000, 244_800, 30_000, &items, &[]), 25_000);
+    assert_eq!(tail_budget(64_000, 57_600, 20_000, &items, &[]), 6_400);
+    // A small local window: never more than half the room left once the fixed prompt is sent again.
+    let history: i64 = items.iter().map(|envelope| estimate_item_token_count(&envelope.item)).sum();
+    let fixed_heavy = tail_budget(31_575, 28_416, 27_600, &items, &[]);
+    assert_eq!(fixed_heavy, (28_416 - (27_600 - history)) / 2);
+    assert!(fixed_heavy < 31_575 / 10);
+    // The compacted history is sent again too, and takes from the same room.
+    assert_eq!(tail_budget(31_575, 28_416, 27_600, &items, &items), (28_416 - 27_600) / 2);
+    // No room at all: nothing.
+    assert_eq!(tail_budget(31_575, 28_416, 40_000, &items, &[]), 0);
+    assert_eq!(tail_budget(0, 28_416, 1_000, &items, &[]), 0);
+}
