@@ -367,7 +367,17 @@ impl SandboxManager {
         argv.extend(command.args.into_iter().map(OsString::from));
 
         let (argv, arg0_override, pending_sandboxed_request) = match sandbox {
-            SandboxType::None => (os_argv_to_strings(argv), None, None),
+            SandboxType::None => {
+                let command = os_argv_to_strings(argv);
+                // Development-only trial, off unless switched on by hand in
+                // the engine's environment; see `dev_private_paths`.
+                #[cfg(target_os = "macos")]
+                let command = match crate::dev_private_paths::trial() {
+                    Some(trial) => trial.wrap(command),
+                    None => command,
+                };
+                (command, None, None)
+            }
             #[cfg(target_os = "macos")]
             SandboxType::MacosSeatbelt => {
                 use crate::seatbelt::CreateSeatbeltCommandArgsParams;
