@@ -108,11 +108,23 @@ pub(crate) async fn prepare_exec_request(
         )
         .await?;
     let Some(sandbox_context) = params.sandbox.as_ref() else {
+        // Development-only trial, off unless switched on by hand in this
+        // process's environment; see `codex_sandboxing`'s `dev_private_paths`.
+        #[cfg(target_os = "macos")]
+        let (command, arg0) = match codex_sandboxing::dev_private_path_wrap_unsandboxed(
+            params.argv.clone(),
+            params.arg0.as_deref(),
+        ) {
+            Some(wrapped) => (wrapped, None),
+            None => (params.argv.clone(), params.arg0.clone()),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (command, arg0) = (params.argv.clone(), params.arg0.clone());
         return Ok(PreparedExecRequest {
-            command: params.argv.clone(),
+            command,
             cwd: native_path(&params.cwd, "cwd")?,
             env,
-            arg0: params.arg0.clone(),
+            arg0,
             sandbox: SandboxType::None,
             network_proxy_handle,
             windows_sandbox: None,

@@ -25,8 +25,10 @@
 //!   Defaults to `/Applications/Google Chrome.app` when that exists.
 //!
 //! Not covered: a command the zsh-fork escalation broker runs unsandboxed
-//! (that feature is under development and off), and a command sent to an
-//! executor on another machine, which keeps its native form in transit.
+//! (that feature is under development and off). A command sent to an
+//! executor keeps its native form in transit and is wrapped by the executor
+//! that starts it, if that executor is a Mac with the trial on. An engine
+//! home that is relative or unset gets no snapshot allowance.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -115,8 +117,12 @@ impl Trial {
                 protected_bundles.push(bundle);
             }
         }
+        // What is left open is settled once, here: resolved again later, a
+        // link the task can rewrite would carry an allowance into a closed
+        // root.
+        let settled = |paths: Vec<PathBuf>| paths.iter().map(|path| real(path)).collect::<Vec<_>>();
         let mut allow_read = lookup(ALLOW_READ)
-            .map(|value| listed(&value))
+            .map(|value| settled(listed(&value)))
             .unwrap_or_default();
         // Each command begins by reading the shell snapshot the engine keeps
         // in its own home, which usually lies inside a closed root. This opens
@@ -125,12 +131,12 @@ impl Trial {
         if let Some(home) = lookup("CODEX_HOME").map(PathBuf::from)
             && home.is_absolute()
         {
-            allow_read.push(home.join("shell_snapshots"));
+            allow_read.push(real(&home.join("shell_snapshots")));
         }
         Some(Self {
             deny,
             allow: lookup(ALLOW)
-                .map(|value| listed(&value))
+                .map(|value| settled(listed(&value)))
                 .unwrap_or_default(),
             allow_read,
             protected_bundles,
@@ -152,14 +158,22 @@ impl Trial {
         let subpaths = |paths: &[PathBuf]| {
             paths
                 .iter()
-                .map(|path| format!("(subpath {})", quoted(&real(path))))
+                .map(|path| format!("(subpath {})", quoted(path)))
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        // A closed root is named as given and as it resolves now: one that
+        // did not exist when the trial was read is closed at its real path.
+        let mut closed: Vec<PathBuf> = Vec::new();
+        for path in self.deny.iter().flat_map(|path| [path.clone(), real(path)]) {
+            if !closed.contains(&path) {
+                closed.push(path);
+            }
+        }
         let mut profile = String::from("(version 1)\n(allow default)\n");
         profile.push_str(&format!(
             "(deny file-read* file-write* {})\n",
-            subpaths(&self.deny)
+            subpaths(&closed)
         ));
         if !self.allow.is_empty() {
             profile.push_str(&format!(
@@ -192,11 +206,23 @@ impl Trial {
     }
 
     pub(crate) fn wrap(&self, command: Vec<String>) -> Vec<String> {
-        let mut wrapped = Vec::with_capacity(command.len() + 4);
+        self.wrap_named(command, None)
+    }
+
+    /// `wrap`, for a command whose first argument is to read as `arg0`: the
+    /// launcher's own override would rename the sandbox launcher instead.
+    pub(crate) fn wrap_named(&self, command: Vec<String>, arg0: Option<&str>) -> Vec<String> {
+        let mut wrapped = Vec::with_capacity(command.len() + 8);
         wrapped.push(SEATBELT.to_string());
         wrapped.push("-p".to_string());
         wrapped.push(self.profile());
         wrapped.push("--".to_string());
+        if let Some(arg0) = arg0 {
+            wrapped.push("/bin/sh".to_string());
+            wrapped.push("-c".to_string());
+            wrapped.push("exec -a \"$0\" \"$@\"".to_string());
+            wrapped.push(arg0.to_string());
+        }
         wrapped.extend(command);
         wrapped
     }
@@ -265,6 +291,10 @@ fn refuses_foreign_libraries(executable: &Path) -> bool {
     let Some(entitlements) = codesign(&["-d", "--entitlements", "-"]) else {
         return false;
     };
+    // An inspection that failed says nothing about what the signature allows.
+    if !described.status.success() || !entitlements.status.success() {
+        return false;
+    }
     signature_refuses_foreign_libraries(
         verified.status.success(),
         &String::from_utf8_lossy(&described.stderr),
@@ -290,6 +320,13 @@ pub(crate) fn signature_refuses_foreign_libraries(
                 .any(|flag| flag.trim() == "runtime")
         });
     verified && hardened && !RELAXING.iter().any(|name| entitlements.contains(name))
+}
+
+/// For a launcher outside this crate that starts a command with no sandbox:
+/// the command as the trial would run it, or `None` when the trial is off.
+/// The caller must drop its own `arg0` override when it uses the result.
+pub fn wrap_unsandboxed(command: Vec<String>, arg0: Option<&str>) -> Option<Vec<String>> {
+    trial().map(|trial| trial.wrap_named(command, arg0))
 }
 
 /// The trial as the engine's environment set it, read once.

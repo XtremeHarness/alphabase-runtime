@@ -185,6 +185,23 @@ fn the_profile_names_every_exemption_exactly_and_escapes_what_it_quotes() {
     assert_eq!(wrapped[0], "/usr/bin/sandbox-exec");
     assert_eq!(wrapped[1], "-p");
     assert_eq!(&wrapped[3..], ["--", "echo", "hi"]);
+    // A command that must read under another name still ends with itself.
+    let named = trial.wrap_named(
+        vec!["/bin/zsh".to_string(), "-lc".to_string()],
+        Some("-zsh"),
+    );
+    assert_eq!(
+        &named[3..],
+        [
+            "--",
+            "/bin/sh",
+            "-c",
+            "exec -a \"$0\" \"$@\"",
+            "-zsh",
+            "/bin/zsh",
+            "-lc"
+        ]
+    );
 }
 
 /// The real thing: a command wrapped by the trial cannot read or change a
@@ -281,6 +298,25 @@ fn a_wrapped_command_is_kept_out_of_closed_roots_and_nothing_else() {
         at(&outside.join("notes.md"))
     ));
     assert_eq!((ok, out.contains("outside needle")), (true, true));
+
+    // Run under another name, the command sees that name and is still confined.
+    let named = trial.wrap_named(
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("echo \"$0\"; cat {}", at(&private.join("record.json"))),
+        ],
+        Some("renamed"),
+    );
+    let output = Command::new(&named[0])
+        .args(&named[1..])
+        .output()
+        .expect("sandbox-exec runs");
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        (out.contains("renamed"), out.contains("private needle")),
+        (true, false)
+    );
 
     let (ok, out) = run("/bin/ps -p $$ -o pid=");
     assert!(ok, "ps runs outside the profile");

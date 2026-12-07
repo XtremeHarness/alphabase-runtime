@@ -20,6 +20,8 @@ pub use bwrap::system_bwrap_warning;
 pub use codex_windows_sandbox::WindowsSandboxProxySettingsMode;
 pub use denial::is_likely_executor_managed_sandbox_denied;
 pub use denial::is_likely_sandbox_denied;
+#[cfg(target_os = "macos")]
+pub use dev_private_paths::wrap_unsandboxed as dev_private_path_wrap_unsandboxed;
 pub use manager::SandboxCommand;
 pub use manager::SandboxDirectSpawnTransformRequest;
 pub use manager::SandboxExecRequest;
