@@ -23,6 +23,10 @@
 //! - `ALPHABASE_DEV_PRIVATE_PATH_SANDBOX_ALLOW_READ`: directories inside those roots left readable.
 //! - `ALPHABASE_DEV_PRIVATE_PATH_SANDBOX_BROWSERS`: browser bundles whose helpers are exempted.
 //!   Defaults to `/Applications/Google Chrome.app` when that exists.
+//!
+//! Not covered: a command the zsh-fork escalation broker runs unsandboxed
+//! (that feature is under development and off), and a command sent to an
+//! executor on another machine, which keeps its native form in transit.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -47,14 +51,38 @@ pub(crate) struct Trial {
     pub exempt: Vec<PathBuf>,
 }
 
-/// Seatbelt matches the path a file really has, so every path is resolved.
-fn resolved(value: &str) -> Vec<PathBuf> {
+fn listed(value: &str) -> Vec<PathBuf> {
     value
         .split(':')
         .map(str::trim)
         .filter(|item| item.starts_with('/'))
-        .map(|item| std::fs::canonicalize(item).unwrap_or_else(|_| PathBuf::from(item)))
+        .map(PathBuf::from)
         .collect()
+}
+
+/// Seatbelt matches the path a file really has. Resolved when a profile is
+/// built, not when the trial is read: a root that does not exist yet, or
+/// whose parent is a link, has no settled spelling until then.
+fn real(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    // Not there yet: resolve the nearest ancestor that is, and keep the rest.
+    let mut missing = Vec::new();
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(resolved) = std::fs::canonicalize(parent) {
+            return missing
+                .iter()
+                .rev()
+                .fold(resolved, |path, name| path.join(name));
+        }
+        current = parent;
+    }
+    path.to_path_buf()
 }
 
 impl Trial {
@@ -63,15 +91,18 @@ impl Trial {
         lookup: impl Fn(&str) -> Option<String>,
         qualifies: impl Fn(&Path) -> bool,
     ) -> Option<Self> {
-        let deny = resolved(&lookup(DENY)?);
+        let deny = listed(&lookup(DENY)?);
         if deny.is_empty() {
             return None;
         }
-        let browsers = match lookup(BROWSERS) {
-            Some(value) => resolved(&value),
-            None if Path::new(DEFAULT_BROWSER).is_dir() => resolved(DEFAULT_BROWSER),
+        let browsers: Vec<PathBuf> = match lookup(BROWSERS) {
+            Some(value) => listed(&value),
+            None if Path::new(DEFAULT_BROWSER).is_dir() => listed(DEFAULT_BROWSER),
             None => Vec::new(),
-        };
+        }
+        .iter()
+        .map(|bundle| real(bundle))
+        .collect();
         let mut exempt: Vec<PathBuf> = SETUID_TOOLS.iter().map(PathBuf::from).collect();
         let mut protected_bundles = Vec::new();
         for bundle in browsers {
@@ -85,17 +116,21 @@ impl Trial {
             }
         }
         let mut allow_read = lookup(ALLOW_READ)
-            .map(|value| resolved(&value))
+            .map(|value| listed(&value))
             .unwrap_or_default();
         // Each command begins by reading the shell snapshot the engine keeps
-        // in its own home, which usually lies inside a closed root.
-        if let Some(home) = lookup("CODEX_HOME") {
-            allow_read.extend(resolved(&format!("{home}/shell_snapshots")));
+        // in its own home, which usually lies inside a closed root. This opens
+        // the snapshots of every session under that home, which hold exported
+        // shell variables: acceptable for a trial, not for a product.
+        if let Some(home) = lookup("CODEX_HOME").map(PathBuf::from)
+            && home.is_absolute()
+        {
+            allow_read.push(home.join("shell_snapshots"));
         }
         Some(Self {
             deny,
             allow: lookup(ALLOW)
-                .map(|value| resolved(&value))
+                .map(|value| listed(&value))
                 .unwrap_or_default(),
             allow_read,
             protected_bundles,
@@ -117,7 +152,7 @@ impl Trial {
         let subpaths = |paths: &[PathBuf]| {
             paths
                 .iter()
-                .map(|path| format!("(subpath {})", quoted(path)))
+                .map(|path| format!("(subpath {})", quoted(&real(path))))
                 .collect::<Vec<_>>()
                 .join(" ")
         };
@@ -208,21 +243,53 @@ fn helper_executables(bundle: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// True when the executable's signature carries the hardened runtime and
-/// library validation, so a library pushed in through the environment is not
-/// loaded into a process that starts outside the profile.
+/// True when a library pushed in through the environment is not loaded into
+/// the executable, which starts outside the profile: its signature is valid
+/// and carries the hardened runtime, and it holds no entitlement that relaxes
+/// that. (A renderer holds `allow-jit` and no `library-validation` flag, and
+/// still refuses a foreign library; measured.)
 fn refuses_foreign_libraries(executable: &Path) -> bool {
-    let Ok(output) = std::process::Command::new("/usr/bin/codesign")
-        .args(["-d", "--verbose=2"])
-        .arg(executable)
-        .output()
-    else {
+    let codesign = |args: &[&str]| {
+        std::process::Command::new("/usr/bin/codesign")
+            .args(args)
+            .arg(executable)
+            .output()
+            .ok()
+    };
+    let Some(verified) = codesign(&["--verify", "--strict"]) else {
         return false;
     };
-    let text = String::from_utf8_lossy(&output.stderr);
-    text.lines()
+    let Some(described) = codesign(&["-d", "--verbose=2"]) else {
+        return false;
+    };
+    let Some(entitlements) = codesign(&["-d", "--entitlements", "-"]) else {
+        return false;
+    };
+    signature_refuses_foreign_libraries(
+        verified.status.success(),
+        &String::from_utf8_lossy(&described.stderr),
+        &String::from_utf8_lossy(&entitlements.stdout),
+    )
+}
+
+pub(crate) fn signature_refuses_foreign_libraries(
+    verified: bool,
+    description: &str,
+    entitlements: &str,
+) -> bool {
+    const RELAXING: &[&str] = &[
+        "com.apple.security.cs.disable-library-validation",
+        "com.apple.security.cs.allow-dyld-environment-variables",
+        "com.apple.security.get-task-allow",
+    ];
+    let hardened = description
+        .lines()
         .find(|line| line.contains("flags="))
-        .is_some_and(|line| line.contains("runtime") && line.contains("library-validation"))
+        .is_some_and(|line| {
+            line.split(['(', ')', ','])
+                .any(|flag| flag.trim() == "runtime")
+        });
+    verified && hardened && !RELAXING.iter().any(|name| entitlements.contains(name))
 }
 
 /// The trial as the engine's environment set it, read once.

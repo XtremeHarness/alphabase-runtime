@@ -487,7 +487,7 @@ impl<'a> SandboxAttempt<'a> {
         );
         let request = self
             .manager
-            .transform(SandboxTransformRequest {
+            .transform_for_transport(SandboxTransformRequest {
                 command,
                 permissions: self.permissions,
                 // The exec-server must receive the native command, not this host's wrapper.

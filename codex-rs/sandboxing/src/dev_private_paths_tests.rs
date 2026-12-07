@@ -76,6 +76,28 @@ fn only_qualifying_helpers_of_a_listed_bundle_are_exempt_and_never_its_other_too
     )
     .expect("trial");
     assert_eq!(with_home.allow_read, vec![home.join("shell_snapshots")]);
+    // A home with a colon in it is one path, and a relative one opens nothing.
+    let colon = root_path.join("a:b");
+    let with_colon = Trial::from_lookup(
+        lookup(&[
+            (DENY, text(&private)),
+            (BROWSERS, String::new()),
+            ("CODEX_HOME", text(&colon)),
+        ]),
+        |_| true,
+    )
+    .expect("trial");
+    assert_eq!(with_colon.allow_read, vec![colon.join("shell_snapshots")]);
+    let relative = Trial::from_lookup(
+        lookup(&[
+            (DENY, text(&private)),
+            (BROWSERS, String::new()),
+            ("CODEX_HOME", "home".to_string()),
+        ]),
+        |_| true,
+    )
+    .expect("trial");
+    assert_eq!(relative.allow_read, Vec::<PathBuf>::new());
 
     // A bundle with no qualifying helper is neither exempted nor touched.
     let none = Trial::from_lookup(
@@ -85,6 +107,53 @@ fn only_qualifying_helpers_of_a_listed_bundle_are_exempt_and_never_its_other_too
     .expect("trial");
     assert_eq!(none.exempt.len(), 2);
     assert_eq!(none.protected_bundles, Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_helper_qualifies_on_its_runtime_and_entitlements_not_on_one_flag() {
+    let plain = "CodeDirectory v=20500 size=772 flags=0x12a00(kill,restrict,library-validation,runtime) hashes=17+3";
+    let renderer =
+        "CodeDirectory v=20500 size=772 flags=0x10a00(kill,restrict,runtime) hashes=17+3";
+    let adhoc = "CodeDirectory v=20400 size=500 flags=0x2(adhoc) hashes=9+0";
+    let jit = "[Key] com.apple.security.cs.allow-jit";
+    assert!(signature_refuses_foreign_libraries(true, plain, ""));
+    assert!(signature_refuses_foreign_libraries(true, renderer, jit));
+    assert!(!signature_refuses_foreign_libraries(false, renderer, jit));
+    assert!(!signature_refuses_foreign_libraries(true, adhoc, ""));
+    assert!(!signature_refuses_foreign_libraries(
+        true,
+        "flags=0x0(none) runtime-version",
+        ""
+    ));
+    for relaxing in [
+        "com.apple.security.cs.disable-library-validation",
+        "com.apple.security.cs.allow-dyld-environment-variables",
+        "com.apple.security.get-task-allow",
+    ] {
+        assert!(!signature_refuses_foreign_libraries(
+            true, renderer, relaxing
+        ));
+    }
+}
+
+#[test]
+fn a_closed_root_that_does_not_exist_yet_is_closed_at_its_real_path_once_it_does() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let root_path = root.path().canonicalize().expect("canonical");
+    let target = root_path.join("target");
+    std::fs::create_dir_all(&target).expect("mkdir");
+    let link = root_path.join("link");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    let trial = Trial::from_lookup(
+        lookup(&[(DENY, text(&link.join("later"))), (BROWSERS, String::new())]),
+        |_| true,
+    )
+    .expect("trial");
+    // Before it exists, and after: the rule names the real location both times.
+    let expected = format!("(subpath \"{}\")", target.join("later").display());
+    assert!(trial.profile().contains(&expected), "{}", trial.profile());
+    std::fs::create_dir_all(target.join("later")).expect("mkdir");
+    assert!(trial.profile().contains(&expected), "{}", trial.profile());
 }
 
 #[test]
@@ -147,22 +216,40 @@ fn a_wrapped_command_is_kept_out_of_closed_roots_and_nothing_else() {
         |_| true,
     )
     .expect("trial");
-    let run = |script: &str| {
+    let launch = |script: &str| {
         let wrapped = trial.wrap(vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
             script.to_string(),
         ]);
-        let output = Command::new(&wrapped[0])
+        Command::new(&wrapped[0])
             .args(&wrapped[1..])
             .output()
-            .expect("sandbox-exec runs");
+            .expect("sandbox-exec runs")
+    };
+    let run = |script: &str| {
+        let output = launch(script);
         (
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
         )
     };
     let at = |path: &Path| format!("'{}'", path.display());
+
+    // Something allowed comes first: when the tests themselves run inside a
+    // sandbox, no second one can start, and every refusal below would pass
+    // without a command having run.
+    let first = launch(&format!("cat {}", at(&outside.join("notes.md"))));
+    let first_stderr = String::from_utf8_lossy(&first.stderr);
+    if !first.status.success()
+        && first_stderr.contains("sandbox-exec: sandbox_apply: Operation not permitted")
+    {
+        return;
+    }
+    assert!(
+        first.status.success(),
+        "an allowed read runs: {first_stderr}"
+    );
 
     let (ok, out) = run(&format!("cat {}", at(&private.join("record.json"))));
     assert_eq!((ok, out.contains("private needle")), (false, false));

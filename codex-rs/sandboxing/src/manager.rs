@@ -336,6 +336,26 @@ impl SandboxManager {
         &self,
         request: SandboxTransformRequest<'_>,
     ) -> Result<SandboxExecRequest, SandboxTransformError> {
+        self.transform_inner(request, /*spawned_here*/ true)
+    }
+
+    /// [`Self::transform`] for a command another process will launch: the
+    /// result keeps the command's native form, with nothing of this host's
+    /// wrapped around it.
+    pub fn transform_for_transport(
+        &self,
+        request: SandboxTransformRequest<'_>,
+    ) -> Result<SandboxExecRequest, SandboxTransformError> {
+        self.transform_inner(request, /*spawned_here*/ false)
+    }
+
+    fn transform_inner(
+        &self,
+        request: SandboxTransformRequest<'_>,
+        spawned_here: bool,
+    ) -> Result<SandboxExecRequest, SandboxTransformError> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = spawned_here;
         let SandboxTransformRequest {
             mut command,
             permissions,
@@ -373,8 +393,8 @@ impl SandboxManager {
                 // the engine's environment; see `dev_private_paths`.
                 #[cfg(target_os = "macos")]
                 let command = match crate::dev_private_paths::trial() {
-                    Some(trial) => trial.wrap(command),
-                    None => command,
+                    Some(trial) if spawned_here => trial.wrap(command),
+                    _ => command,
                 };
                 (command, None, None)
             }
