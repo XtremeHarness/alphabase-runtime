@@ -194,7 +194,7 @@ fn the_profile_names_every_exemption_exactly_and_escapes_what_it_quotes() {
         &named[3..],
         [
             "--",
-            "/bin/sh",
+            "/bin/bash",
             "-c",
             "exec -a \"$0\" \"$@\"",
             "-zsh",

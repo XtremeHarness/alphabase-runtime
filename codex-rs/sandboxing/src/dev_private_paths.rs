@@ -218,7 +218,8 @@ impl Trial {
         wrapped.push(self.profile());
         wrapped.push("--".to_string());
         if let Some(arg0) = arg0 {
-            wrapped.push("/bin/sh".to_string());
+            // bash by name: `exec -a` is not in every shell that can stand at /bin/sh.
+            wrapped.push("/bin/bash".to_string());
             wrapped.push("-c".to_string());
             wrapped.push("exec -a \"$0\" \"$@\"".to_string());
             wrapped.push(arg0.to_string());
@@ -326,6 +327,10 @@ pub(crate) fn signature_refuses_foreign_libraries(
 /// the command as the trial would run it, or `None` when the trial is off.
 /// The caller must drop its own `arg0` override when it uses the result.
 pub fn wrap_unsandboxed(command: Vec<String>, arg0: Option<&str>) -> Option<Vec<String>> {
+    // An empty command is the caller's to refuse; wrapping would hide it.
+    if command.is_empty() {
+        return None;
+    }
     trial().map(|trial| trial.wrap_named(command, arg0))
 }
 
