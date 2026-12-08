@@ -187,6 +187,30 @@ impl Trial {
                 subpaths(&self.allow_read)
             ));
         }
+        // A directory left open inside a closed root is reached through
+        // closed directories. Tools that resolve or search upward from it
+        // (git, Chrome) stat each of them and give up when refused. Their
+        // attributes are allowed, one by one; listing them and anything else
+        // in them stays closed.
+        let mut ancestors: Vec<PathBuf> = Vec::new();
+        for open in self.allow.iter().chain(&self.allow_read) {
+            for ancestor in open.ancestors().skip(1) {
+                let closed_here = closed.iter().any(|root| ancestor.starts_with(root));
+                if closed_here && !ancestors.iter().any(|known| known == ancestor) {
+                    ancestors.push(ancestor.to_path_buf());
+                }
+            }
+        }
+        if !ancestors.is_empty() {
+            profile.push_str(&format!(
+                "(allow file-read-metadata {})\n",
+                ancestors
+                    .iter()
+                    .map(|path| format!("(literal {})", quoted(path)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
         let literals = self
             .exempt
             .iter()

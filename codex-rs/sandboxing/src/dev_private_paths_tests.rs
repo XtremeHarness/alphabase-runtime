@@ -176,6 +176,7 @@ fn the_profile_names_every_exemption_exactly_and_escapes_what_it_quotes() {
             "(deny file-read* file-write* (subpath \"/data/pro\\\"file\"))\n",
             "(allow file-read* file-write* (subpath \"/data/pro\\\"file/worktree\"))\n",
             "(allow file-read* (subpath \"/data/pro\\\"file/bin\"))\n",
+            "(allow file-read-metadata (literal \"/data/pro\\\"file\"))\n",
             "(allow process-exec* (literal \"/bin/ps\") (literal \"/Applications/B.app/h\") (with no-sandbox))\n",
             "(deny file-write* (subpath \"/Applications/B.app\"))\n",
         )
@@ -317,6 +318,16 @@ fn a_wrapped_command_is_kept_out_of_closed_roots_and_nothing_else() {
         (out.contains("renamed"), out.contains("private needle")),
         (true, false)
     );
+
+    // Tools that walk upward from an open directory still work, and the
+    // closed directories on the way can be stat'ed but not listed.
+    let (ok, _) = run(&format!(
+        "cd {} && git init -q repo && git -C repo status --short",
+        at(&open)
+    ));
+    assert!(ok, "git works in an open directory inside a closed root");
+    let (ok, out) = run(&format!("ls {}", at(&private)));
+    assert_eq!((ok, out.contains("record.json")), (false, false));
 
     let (ok, out) = run("/bin/ps -p $$ -o pid=");
     assert!(ok, "ps runs outside the profile");
