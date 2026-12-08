@@ -12336,6 +12336,65 @@ async fn fatal_tool_error_stops_turn_and_reports_error() {
     }
 }
 
+#[tokio::test]
+async fn malformed_function_arguments_are_refused_before_any_handler_runs() {
+    let (session, turn_context, _rx) = make_session_and_context_with_rx().await;
+    let step_context = StepContext::for_test(Arc::clone(&turn_context));
+    let (registry, hosted_specs) = tool_registry_for_test_step(step_context.as_ref());
+    let router = ToolRouter::from_registry(
+        step_context.turn.as_ref(),
+        step_context.turn.model_info(),
+        registry,
+        hosted_specs,
+        &Default::default(),
+    );
+    // A custom-registered tool would be fatal with a function payload; the
+    // malformed-arguments refusal comes first and keeps the turn alive.
+    let cases = [
+        ("exec_command", r#"{"cmd":"grep \d+ file"}"#.to_string()),
+        ("apply_patch", r#"{"cmd":"grep \d+ file"}"#.to_string()),
+        // The bridge's wrapper for arguments it could not parse.
+        (
+            "new_context",
+            serde_json::json!({ crate::tools::router::UNPARSED_ARGUMENTS_KEY: "{\"x\":" })
+                .to_string(),
+        ),
+    ];
+    for (name, arguments) in cases {
+        let call = ToolRouter::build_tool_call(ResponseItem::FunctionCall {
+            id: None,
+            name: name.to_string(),
+            namespace: None,
+            arguments,
+            encrypted_function_args: None,
+            call_id: "call-malformed".to_string(),
+            internal_chat_message_metadata_passthrough: None,
+        })
+        .expect("build tool call")
+        .expect("tool call present");
+        let tracker = Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new()));
+        let err = router
+            .dispatch_tool_call_with_code_mode_result(
+                Arc::clone(&session),
+                Arc::clone(&step_context),
+                CancellationToken::new(),
+                tracker,
+                call,
+                ToolCallSource::Direct,
+            )
+            .await
+            .err()
+            .expect("expected a refusal");
+        match err {
+            FunctionCallError::RespondToModel(message) => {
+                assert!(message.contains("valid JSON object"), "{message}");
+                assert!(message.contains("did not run"), "{message}");
+            }
+            other => panic!("expected RespondToModel, got {other:?}"),
+        }
+    }
+}
+
 async fn sample_rollout(
     session: &Session,
     _turn_context: &TurnContext,

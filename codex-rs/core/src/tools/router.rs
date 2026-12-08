@@ -378,22 +378,37 @@ impl ToolRouter {
         let event_turn = Arc::clone(&turn);
         let event_call_id = call_id.clone();
         let event_tool = tool_name.to_string();
-        let invocation = ToolInvocation {
-            session,
-            turn,
-            step_context,
-            cancellation_token,
-            tracker,
-            call_id,
-            tool_name,
-            source,
-            payload,
+        // Function arguments are JSON by contract, and some handlers ignore
+        // theirs, so a malformed call must never reach one. The AlphaBase
+        // bridge wraps arguments the provider sent unparsed as
+        // {UNPARSED_ARGUMENTS_KEY: text}; refuse those and any non-JSON text,
+        // and let the model reissue the call.
+        let malformed = match &payload {
+            ToolPayload::Function { arguments } => malformed_arguments(arguments),
+            _ => None,
         };
-
-        let result = self
-            .registry
-            .dispatch_any_with_terminal_outcome(invocation, terminal_outcome_reached)
-            .await;
+        let result = if let Some(reason) = malformed {
+            Err(FunctionCallError::RespondToModel(format!(
+                "The arguments for {tool_name} {reason}, so the call did not run. \
+                 Reissue it with a valid JSON object of arguments: inside a JSON string, write each \
+                 backslash as \\\\ and each newline as \\n."
+            )))
+        } else {
+            let invocation = ToolInvocation {
+                session,
+                turn,
+                step_context,
+                cancellation_token,
+                tracker,
+                call_id,
+                tool_name,
+                source,
+                payload,
+            };
+            self.registry
+                .dispatch_any_with_terminal_outcome(invocation, terminal_outcome_reached)
+                .await
+        };
         if let Err(error) = &result {
             event_session
                 .send_event(
@@ -409,6 +424,30 @@ impl ToolRouter {
                 .await;
         }
         result
+    }
+}
+
+/// The key under which the AlphaBase bridge forwards tool arguments that the
+/// provider sent as unparseable text.
+pub(crate) const UNPARSED_ARGUMENTS_KEY: &str = "alphabase_unparsed_arguments";
+
+/// Why function arguments cannot run, if they cannot. Blank text keeps its
+/// existing meaning. The bridge's wrapper is exactly one key with a string.
+pub(crate) fn malformed_arguments(arguments: &str) -> Option<String> {
+    if arguments.trim().is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<serde_json::Value>(arguments) {
+        Err(error) => Some(format!("are not valid JSON ({error})")),
+        Ok(serde_json::Value::Object(map))
+            if map.len() == 1
+                && map
+                    .get(UNPARSED_ARGUMENTS_KEY)
+                    .is_some_and(serde_json::Value::is_string) =>
+        {
+            Some("could not be parsed".to_string())
+        }
+        Ok(_) => None,
     }
 }
 

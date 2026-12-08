@@ -652,3 +652,20 @@ fn namespace_function_names(specs: &[ToolSpec], namespace_name: &str) -> Vec<Str
         })
         .unwrap_or_default()
 }
+
+#[test]
+fn malformed_arguments_refuses_only_non_json_and_the_bridge_wrapper() {
+    use super::UNPARSED_ARGUMENTS_KEY;
+    use super::malformed_arguments;
+    assert_eq!(malformed_arguments(""), None);
+    assert_eq!(malformed_arguments(" \u{a0}\n"), None);
+    assert_eq!(malformed_arguments(r#"{"patch":"x"}"#), None);
+    assert!(malformed_arguments(r#"{"patch":"\d"}"#).is_some());
+    let wrapped = serde_json::json!({ UNPARSED_ARGUMENTS_KEY: "{" }).to_string();
+    assert!(malformed_arguments(&wrapped).is_some());
+    // A tool's own parameter of that name is not the wrapper.
+    let own = serde_json::json!({ UNPARSED_ARGUMENTS_KEY: "{", "other": 1 }).to_string();
+    assert_eq!(malformed_arguments(&own), None);
+    let number = serde_json::json!({ UNPARSED_ARGUMENTS_KEY: 1 }).to_string();
+    assert_eq!(malformed_arguments(&number), None);
+}
