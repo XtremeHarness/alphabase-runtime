@@ -293,6 +293,9 @@ pub(crate) async fn run_turn(
     let mut stop_hook_active = false;
     let mut capacity_recoveries: u32 = 0;
     let mut recovery_allowance = RecoveryAllowance::default();
+    // Answer text earlier in the turn: a later textless ending (an answer,
+    // then only bookkeeping) is the sidecar's to resolve, not a missing reply.
+    let mut turn_has_answer_text = false;
     // Although from the perspective of codex.rs, TurnDiffTracker has the lifecycle of a Task which contains
     // many turns, from the perspective of the user, it is a single turn.
     let turn_diff_tracker = Arc::new(tokio::sync::Mutex::new(
@@ -413,6 +416,7 @@ pub(crate) async fn run_turn(
                 // correction in history and the turn continues.
                 let recovery = recovery.or_else(|| {
                     (!model_needs_follow_up
+                        && !turn_has_answer_text
                         && sampling_request_last_agent_message
                             .as_deref()
                             .is_none_or(|message| message.trim().is_empty())
@@ -426,6 +430,9 @@ pub(crate) async fn run_turn(
                         unfinished: Vec::new(),
                     })
                 });
+                turn_has_answer_text |= sampling_request_last_agent_message
+                    .as_deref()
+                    .is_some_and(|message| !message.trim().is_empty());
                 if !recovery_allowance.admit(progress, recovery.is_some()) {
                     let cause = recovery
                         .as_ref()
@@ -1757,10 +1764,14 @@ struct SamplingRequestResult {
 }
 
 /// Turns whose last response has no reply get one in the same turn. Internal
-/// sessions and plan mode keep their own completion rules.
+/// sessions, subagents (review included) and plan mode keep their own
+/// completion rules.
 fn recovers_missing_replies(turn_context: &TurnContext) -> bool {
     turn_context.config.features.enabled(Feature::TurnRecovery)
-        && !matches!(turn_context.session_source, SessionSource::Internal(_))
+        && !matches!(
+            turn_context.session_source,
+            SessionSource::Internal(_) | SessionSource::SubAgent(_)
+        )
         && turn_context.mode() != ModeKind::Plan
 }
 
@@ -2419,6 +2430,8 @@ async fn try_run_sampling_request(
     let turn_recovery = turn_context.config.features.enabled(Feature::TurnRecovery);
     let mut progress = false;
     let mut produced_output = false;
+    // A call the router will refuse for malformed arguments (#169).
+    let mut refused_call = false;
     // Calls opened in the stream that have not completed, with their text so far.
     let mut unfinished_calls: Vec<UnfinishedCall> = Vec::new();
     let mut active_tool_argument_diff_consumers: HashMap<
@@ -2482,13 +2495,12 @@ async fn try_run_sampling_request(
             // A response cut off at the output limit is recovered in this
             // turn: completed items are saved and the model continues.
             Some(Err(err)) if turn_recovery && is_output_limit_cutoff(&err) => {
+                // Cut-off text is not a reply, and not progress: a model that
+                // keeps running past the limit spends the allowance.
                 break Ok(SamplingRequestResult {
                     needs_follow_up,
-                    last_agent_message: last_agent_message.clone(),
-                    progress: progress
-                        || last_agent_message
-                            .as_deref()
-                            .is_some_and(|message| !message.trim().is_empty()),
+                    last_agent_message: None,
+                    progress,
                     produced_output: true,
                     recovery: Some(PendingRecovery {
                         cause: RecoveryCause::OutputLimit,
@@ -2519,7 +2531,11 @@ async fn try_run_sampling_request(
                         call_id, arguments, ..
                     } => {
                         unfinished_calls.retain(|call| &call.call_id != call_id);
-                        progress |= crate::tools::router::malformed_arguments(arguments).is_none();
+                        if crate::tools::router::malformed_arguments(arguments).is_some() {
+                            refused_call = true;
+                        } else {
+                            progress = true;
+                        }
                     }
                     ResponseItem::CustomToolCall { call_id, .. } => {
                         unfinished_calls.retain(|call| &call.call_id != call_id);
@@ -2668,7 +2684,6 @@ async fn try_run_sampling_request(
                     unfinished_calls.push(UnfinishedCall {
                         call_id: call_id.clone(),
                         name: name.clone(),
-                        namespace: namespace.clone(),
                         partial_arguments: String::new(),
                     });
                 } else if let ResponseItem::FunctionCall {
@@ -2688,7 +2703,6 @@ async fn try_run_sampling_request(
                     unfinished_calls.push(UnfinishedCall {
                         call_id: call_id.clone(),
                         name: name.clone(),
-                        namespace: namespace.clone(),
                         partial_arguments: String::new(),
                     });
                 }
@@ -2856,11 +2870,23 @@ async fn try_run_sampling_request(
                     || last_agent_message
                         .as_deref()
                         .is_some_and(|message| !message.trim().is_empty());
-                let recovery =
-                    (turn_recovery && !unfinished_calls.is_empty()).then(|| PendingRecovery {
+                let recovery = if !turn_recovery {
+                    None
+                } else if !unfinished_calls.is_empty() {
+                    Some(PendingRecovery {
                         cause: RecoveryCause::UnfinishedTool,
                         unfinished: std::mem::take(&mut unfinished_calls),
-                    });
+                    })
+                } else if refused_call && !progress {
+                    // The refusal already told the model; this only spends
+                    // the allowance, so repeated malformed calls stop.
+                    Some(PendingRecovery {
+                        cause: RecoveryCause::MalformedToolCall,
+                        unfinished: Vec::new(),
+                    })
+                } else {
+                    None
+                };
                 break Ok(SamplingRequestResult {
                     needs_follow_up,
                     last_agent_message,

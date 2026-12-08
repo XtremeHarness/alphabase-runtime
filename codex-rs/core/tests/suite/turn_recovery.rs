@@ -128,15 +128,16 @@ async fn an_unfinished_tool_call_gets_an_error_result_and_the_turn_continues_imp
     assert_eq!(errors, Vec::<String>::new());
     let requests = mock.requests();
     assert_eq!(requests.len(), 2);
-    let retry = &requests[1];
-    assert!(retry.has_function_call("call-unfinished"));
-    let output = retry
-        .function_call_output_text("call-unfinished")
-        .expect("error result under the unfinished call");
-    assert!(output.contains("did not run"), "{output}");
+    // The call never ran, so it is never recorded as a call with a result.
+    assert!(!requests[1].has_function_call("call-unfinished"));
     let notes = recovery_notes(&mock, 1);
     assert_eq!(notes.len(), 1);
     assert!(notes[0].contains("cause: unfinished_tool"), "{}", notes[0]);
+    assert!(
+        notes[0].contains("The unfinished call to apply_patch did not run"),
+        "{}",
+        notes[0]
+    );
     Ok(())
 }
 
@@ -170,11 +171,9 @@ async fn a_response_cut_off_at_the_output_limit_continues_without_an_identical_r
     let notes = recovery_notes(&mock, 1);
     assert_eq!(notes.len(), 1);
     assert!(notes[0].contains("cause: output_limit"), "{}", notes[0]);
-    // The cut-off call is recorded as not run, never dispatched.
-    let output = mock.requests()[1]
-        .function_call_output_text("call-unfinished")
-        .expect("error result under the cut-off call");
-    assert!(output.contains("did not run"), "{output}");
+    // The cut-off call is named as not run, never dispatched or recorded.
+    assert!(!mock.requests()[1].has_function_call("call-unfinished"));
+    assert!(notes[0].contains("apply_patch did not run"), "{}", notes[0]);
     Ok(())
 }
 
@@ -250,5 +249,70 @@ async fn recoveries_without_progress_stop_the_turn_with_a_specific_error_impl() 
         errors[0]
     );
     assert!(errors[0].contains("(empty_response)"), "{}", errors[0]);
+    Ok(())
+}
+
+#[test]
+fn repeated_malformed_calls_spend_the_allowance() -> Result<()> {
+    on_large_stack(
+        "repeated_malformed_calls_spend_the_allowance",
+        repeated_malformed_calls_spend_the_allowance_impl,
+    )
+}
+
+async fn repeated_malformed_calls_spend_the_allowance_impl() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let malformed = |id: &str| {
+        vec![
+            ev_response_created(id),
+            ev_function_call(
+                &format!("call-{id}"),
+                "no_such_tool",
+                r#"{"cmd":"grep \d"}"#,
+            ),
+            ev_completed(id),
+        ]
+    };
+    let (mock, errors) = run_turn(vec![
+        malformed("resp-1"),
+        malformed("resp-2"),
+        malformed("resp-3"),
+        malformed("resp-4"),
+    ])
+    .await?;
+    assert_eq!(mock.requests().len(), 4);
+    // The router's refusal reached the model each time; no extra note.
+    assert!(recovery_notes(&mock, 3).is_empty());
+    let refusal = mock.requests()[1]
+        .function_call_output_text("call-resp-1")
+        .expect("refusal under the malformed call");
+    assert!(refusal.contains("did not run"), "{refusal}");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("(malformed_tool_call)"), "{}", errors[0]);
+    Ok(())
+}
+
+#[test]
+fn a_textless_ending_after_an_answer_is_left_to_the_client() -> Result<()> {
+    on_large_stack(
+        "a_textless_ending_after_an_answer_is_left_to_the_client",
+        a_textless_ending_after_an_answer_is_left_to_the_client_impl,
+    )
+}
+
+async fn a_textless_ending_after_an_answer_is_left_to_the_client_impl() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let (mock, errors) = run_turn(vec![
+        vec![
+            ev_response_created("resp-1"),
+            ev_assistant_message("msg-1", "The file is patched."),
+            ev_function_call("call-1", "no_such_tool", "{}"),
+            ev_completed("resp-1"),
+        ],
+        vec![ev_response_created("resp-2"), ev_completed("resp-2")],
+    ])
+    .await?;
+    assert_eq!(errors, Vec::<String>::new());
+    assert_eq!(mock.requests().len(), 2);
     Ok(())
 }
