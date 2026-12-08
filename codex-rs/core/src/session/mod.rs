@@ -242,6 +242,7 @@ pub(crate) mod time_reminder;
 mod token_budget;
 pub(crate) mod turn;
 pub(crate) mod turn_context;
+mod turn_recovery;
 mod turn_input;
 mod turn_suspension;
 mod world_state;

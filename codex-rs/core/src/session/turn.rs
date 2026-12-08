@@ -13,6 +13,7 @@ use crate::compact_remote::run_inline_remote_auto_compact_task;
 use crate::compact_remote_v2::run_inline_remote_auto_compact_task as run_inline_remote_auto_compact_task_v2;
 use crate::connectors;
 use crate::context::ContextualUserFragment;
+use crate::context::RecoveryCause;
 use crate::context_manager::estimate_item_token_count;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::feedback_tags;
@@ -39,6 +40,12 @@ use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
+use crate::session::turn_recovery::PendingRecovery;
+use crate::session::turn_recovery::RecoveryAllowance;
+use crate::session::turn_recovery::UnfinishedCall;
+use crate::session::turn_recovery::exhausted_message;
+use crate::session::turn_recovery::is_output_limit_cutoff;
+use crate::session::turn_recovery::recovery_items;
 use crate::skills::emit_explicit_skill_invocations;
 use crate::stream_events_utils::HandleOutputCtx;
 use crate::stream_events_utils::InFlightFuture;
@@ -285,6 +292,7 @@ pub(crate) async fn run_turn(
     let mut last_agent_message: Option<String> = None;
     let mut stop_hook_active = false;
     let mut capacity_recoveries: u32 = 0;
+    let mut recovery_allowance = RecoveryAllowance::default();
     // Although from the perspective of codex.rs, TurnDiffTracker has the lifecycle of a Task which contains
     // many turns, from the perspective of the user, it is a single turn.
     let turn_diff_tracker = Arc::new(tokio::sync::Mutex::new(
@@ -397,7 +405,54 @@ pub(crate) async fn run_turn(
                 let SamplingRequestResult {
                     needs_follow_up: model_needs_follow_up,
                     last_agent_message: sampling_request_last_agent_message,
+                    progress,
+                    produced_output,
+                    recovery,
                 } = sampling_request_output;
+                // A response that ends in a recoverable state gets a
+                // correction in history and the turn continues.
+                let recovery = recovery.or_else(|| {
+                    (!model_needs_follow_up
+                        && sampling_request_last_agent_message
+                            .as_deref()
+                            .is_none_or(|message| message.trim().is_empty())
+                        && recovers_missing_replies(turn_context.as_ref()))
+                    .then(|| PendingRecovery {
+                        cause: if produced_output {
+                            RecoveryCause::MissingReply
+                        } else {
+                            RecoveryCause::EmptyResponse
+                        },
+                        unfinished: Vec::new(),
+                    })
+                });
+                if !recovery_allowance.admit(progress, recovery.is_some()) {
+                    let cause = recovery
+                        .as_ref()
+                        .map_or(RecoveryCause::MissingReply, |pending| pending.cause);
+                    let e = CodexErr::InvalidRequest(exhausted_message(cause));
+                    info!("Turn error: {e:#}");
+                    let error = e.to_codex_protocol_error();
+                    sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone())
+                        .await;
+                    sess.track_turn_codex_error(turn_context.as_ref(), &e);
+                    let event = EventMsg::Error(e.to_error_event(/*message_prefix*/ None));
+                    sess.send_event(&turn_context, event).await;
+                    break;
+                }
+                let model_needs_follow_up = if let Some(pending) = recovery {
+                    info!(
+                        turn_id = %turn_context.sub_id,
+                        cause = pending.cause.code(),
+                        unfinished_calls = pending.unfinished.len(),
+                        "recovering the turn in place"
+                    );
+                    sess.record_conversation_items(&turn_context, &recovery_items(&pending))
+                        .await;
+                    true
+                } else {
+                    model_needs_follow_up
+                };
                 if model_needs_follow_up {
                     sess.input_queue
                         .accept_mailbox_delivery_for_current_turn(
@@ -1693,6 +1748,20 @@ pub(crate) async fn built_tools(
 struct SamplingRequestResult {
     needs_follow_up: bool,
     last_agent_message: Option<String>,
+    /// The response contained a tool call that can run or answer text.
+    progress: bool,
+    /// The response completed at least one output item.
+    produced_output: bool,
+    /// What the response left to recover, if it ended in a recoverable state.
+    recovery: Option<PendingRecovery>,
+}
+
+/// Turns whose last response has no reply get one in the same turn. Internal
+/// sessions and plan mode keep their own completion rules.
+fn recovers_missing_replies(turn_context: &TurnContext) -> bool {
+    turn_context.config.features.enabled(Feature::TurnRecovery)
+        && !matches!(turn_context.session_source, SessionSource::Internal(_))
+        && turn_context.mode() != ModeKind::Plan
 }
 
 /// Ephemeral per-response state for streaming a single proposed plan.
@@ -2347,6 +2416,11 @@ async fn try_run_sampling_request(
     let mut needs_follow_up = false;
     let mut last_agent_message: Option<String> = None;
     let mut active_item: Option<TurnItem> = None;
+    let turn_recovery = turn_context.config.features.enabled(Feature::TurnRecovery);
+    let mut progress = false;
+    let mut produced_output = false;
+    // Calls opened in the stream that have not completed, with their text so far.
+    let mut unfinished_calls: Vec<UnfinishedCall> = Vec::new();
     let mut active_tool_argument_diff_consumers: HashMap<
         String,
         Box<dyn ToolArgumentDiffConsumer>,
@@ -2405,6 +2479,23 @@ async fn try_run_sampling_request(
 
         let event = match event {
             Some(Ok(event)) => event,
+            // A response cut off at the output limit is recovered in this
+            // turn: completed items are saved and the model continues.
+            Some(Err(err)) if turn_recovery && is_output_limit_cutoff(&err) => {
+                break Ok(SamplingRequestResult {
+                    needs_follow_up,
+                    last_agent_message: last_agent_message.clone(),
+                    progress: progress
+                        || last_agent_message
+                            .as_deref()
+                            .is_some_and(|message| !message.trim().is_empty()),
+                    produced_output: true,
+                    recovery: Some(PendingRecovery {
+                        cause: RecoveryCause::OutputLimit,
+                        unfinished: std::mem::take(&mut unfinished_calls),
+                    }),
+                });
+            }
             Some(Err(err)) => break Err(err),
             None => {
                 break Err(CodexErr::Stream(
@@ -2422,6 +2513,23 @@ async fn try_run_sampling_request(
             ResponseEvent::Created => {}
             ResponseEvent::OutputItemDone(mut item) => {
                 assign_missing_streamed_response_item_id(&mut item, active_item.as_ref());
+                produced_output = true;
+                match &item {
+                    ResponseItem::FunctionCall {
+                        call_id, arguments, ..
+                    } => {
+                        unfinished_calls.retain(|call| &call.call_id != call_id);
+                        progress |= crate::tools::router::malformed_arguments(arguments).is_none();
+                    }
+                    ResponseItem::CustomToolCall { call_id, .. } => {
+                        unfinished_calls.retain(|call| &call.call_id != call_id);
+                        progress = true;
+                    }
+                    ResponseItem::ToolSearchCall { .. } | ResponseItem::LocalShellCall { .. } => {
+                        progress = true;
+                    }
+                    _ => {}
+                }
                 if analytics_tool_call_ids.len() < MAX_ANALYTICS_TOOL_CALL_IDS_PER_RESPONSE {
                     let call_id = match &item {
                         ResponseItem::FunctionCall { call_id, .. }
@@ -2533,6 +2641,9 @@ async fn try_run_sampling_request(
                     break Ok(SamplingRequestResult {
                         needs_follow_up: true,
                         last_agent_message,
+                        progress: true,
+                        produced_output: true,
+                        recovery: None,
                     });
                 }
             }
@@ -2554,6 +2665,12 @@ async fn try_run_sampling_request(
                         active_tool_argument_diff_consumers.insert(call_id.clone(), consumer);
                     }
                     active_tool_inputs.insert(call_id.clone(), (source, tool_name.to_string()));
+                    unfinished_calls.push(UnfinishedCall {
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        namespace: namespace.clone(),
+                        partial_arguments: String::new(),
+                    });
                 } else if let ResponseItem::FunctionCall {
                     call_id,
                     name,
@@ -2568,6 +2685,12 @@ async fn try_run_sampling_request(
                             ToolName::new(namespace.clone(), name.as_str()).to_string(),
                         ),
                     );
+                    unfinished_calls.push(UnfinishedCall {
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        namespace: namespace.clone(),
+                        partial_arguments: String::new(),
+                    });
                 }
                 if let Some(turn_item) = handle_non_tool_response_item(
                     sess.as_ref(),
@@ -2729,9 +2852,21 @@ async fn try_run_sampling_request(
                 if let Some(false) = end_turn {
                     needs_follow_up = true;
                 }
+                let progress = progress
+                    || last_agent_message
+                        .as_deref()
+                        .is_some_and(|message| !message.trim().is_empty());
+                let recovery =
+                    (turn_recovery && !unfinished_calls.is_empty()).then(|| PendingRecovery {
+                        cause: RecoveryCause::UnfinishedTool,
+                        unfinished: std::mem::take(&mut unfinished_calls),
+                    });
                 break Ok(SamplingRequestResult {
                     needs_follow_up,
                     last_agent_message,
+                    progress,
+                    produced_output,
+                    recovery,
                 });
             }
             ResponseEvent::OutputTextDelta(delta) => {
@@ -2805,6 +2940,12 @@ async fn try_run_sampling_request(
                     .as_ref()
                     .and_then(|call_id| active_tool_inputs.get_key_value(call_id))
                 {
+                    if let Some(call) = unfinished_calls
+                        .iter_mut()
+                        .find(|call| &call.call_id == active_call_id)
+                    {
+                        call.partial_arguments.push_str(&delta);
+                    }
                     sess.send_event(
                         &turn_context,
                         EventMsg::ToolCallInputDelta(

@@ -314,6 +314,10 @@ pub enum Feature {
     RolloutBudget,
     /// Add current-time reminders to model-visible context.
     CurrentTimeReminder,
+    /// Recover a response that ends without a usable result in the same turn:
+    /// an unfinished tool call, an output-limit cut-off, an empty response or
+    /// a missing reply. Bounded by progress.
+    TurnRecovery,
     /// Route MCP tool approval prompts through the MCP elicitation request path.
     ToolCallMcpElicitation,
     /// Prompt Codex Apps connector auth failures through MCP URL elicitations.
@@ -1542,6 +1546,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::CurrentTimeReminder,
         key: "current_time_reminder",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::TurnRecovery,
+        key: "turn_recovery",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },

@@ -999,6 +999,9 @@
             "tui_app_server": {
               "type": "boolean"
             },
+            "turn_recovery": {
+              "type": "boolean"
+            },
             "unavailable_dummy_tools": {
               "type": "boolean"
             },
@@ -6288,6 +6291,9 @@
           "type": "boolean"
         },
         "tui_app_server": {
+          "type": "boolean"
+        },
+        "turn_recovery": {
           "type": "boolean"
         },
         "unavailable_dummy_tools": {
