@@ -4205,6 +4205,91 @@ async fn manual_compact_non_context_failure_retries_then_emits_task_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_compaction_invalid_prompt_stops_and_keeps_checkpoint() {
+    skip_if_no_network!();
+
+    let server = start_mock_server().await;
+    let first_turn = sse(vec![
+        ev_assistant_message("m1", FIRST_REPLY),
+        ev_completed("r1"),
+    ]);
+    let checkpoint = sse(vec![
+        ev_assistant_message("m2", SUMMARY_TEXT),
+        ev_completed("saved-summary"),
+    ]);
+    let message = "The provider could not fit the context needed to finish the progress summary.";
+    let rejected = sse_failed("rejected-summary", "invalid_prompt", message);
+    let resumed = sse(vec![
+        ev_assistant_message("m3", FINAL_REPLY),
+        ev_completed("resumed"),
+    ]);
+    let requests =
+        mount_sse_sequence(&server, vec![first_turn, checkpoint, rejected, resumed]).await;
+    let provider = non_openai_model_provider(&server);
+    let mut builder = test_codex().with_config(move |config| {
+        config.model_provider = provider;
+        config.model_provider.stream_max_retries = Some(5);
+        config.model_auto_compact_token_limit = Some(200_000);
+        set_test_compact_prompt(config);
+    });
+    let test = builder.build(&server).await.expect("create conversation");
+    let rollout = test.codex.rollout_path().expect("rollout path");
+    let codex = test.codex;
+
+    codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Continue the plan".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await
+        .expect("start task");
+    wait_for_event(&codex, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+
+    codex.submit(Op::Compact).await.expect("save checkpoint");
+    wait_for_event(&codex, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    assert_eq!(requests.requests().len(), 2);
+
+    codex.submit(Op::Compact).await.expect("attempt compaction");
+    loop {
+        let event = codex.next_event().await.expect("compaction event");
+        match event.msg {
+            EventMsg::StreamError(error) => panic!("unexpected retry: {}", error.message),
+            EventMsg::Error(error) if error.message.contains(message) => break,
+            EventMsg::TurnComplete(_) => panic!("completed without a terminal fit error"),
+            _ => {}
+        }
+    }
+    wait_for_event(&codex, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    assert_eq!(
+        requests.requests().len(),
+        3,
+        "the failed compaction ran once"
+    );
+    let saved = fs::read_to_string(rollout)
+        .expect("read durable rollout")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<RolloutLine>(line).ok())
+        .filter_map(|line| match line.item {
+            RolloutItem::Compacted(item) => item.compaction_response_id,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(saved, vec!["saved-summary"]);
+
+    codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Resume from the saved work".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await
+        .expect("resume task");
+    wait_for_event(&codex, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    let sent = requests.requests();
+    assert_eq!(sent.len(), 4);
+    assert!(sent[3].body_json().to_string().contains(SUMMARY_TEXT));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manual_compact_twice_preserves_latest_user_messages() {
     skip_if_no_network!();
 
