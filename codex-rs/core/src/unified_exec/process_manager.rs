@@ -1369,6 +1369,19 @@ impl UnifiedExecProcessManager {
             .shell
             .as_ref()
             .unwrap_or(session_shell.as_ref());
+        // A forced rm may act inside the session's workspace and temporary
+        // directories without counting as dangerous; see ForcedRmScope.
+        let forced_rm_scope = match (
+            request.turn_environment.cwd().to_abs_path(),
+            cwd.to_abs_path(),
+        ) {
+            (Ok(workspace), Ok(command_cwd)) => Some(crate::exec_policy::ForcedRmScope::new(
+                vec![workspace.to_path_buf()],
+                command_cwd.to_path_buf(),
+                &request.command,
+            )),
+            _ => None,
+        };
         let exec_approval_requirement = context
             .session
             .services
@@ -1387,6 +1400,7 @@ impl UnifiedExecProcessManager {
                     },
                     prefix_rule: request.prefix_rule.clone(),
                     allow_prefix_rules: context.step_context.turn.allow_prefix_rules(),
+                    forced_rm_scope: forced_rm_scope.as_ref(),
                 },
                 configured_shell,
                 &request.shell_mode,

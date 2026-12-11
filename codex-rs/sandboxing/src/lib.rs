@@ -3,6 +3,8 @@ mod bwrap;
 mod denial;
 #[cfg(target_os = "macos")]
 mod dev_private_paths;
+#[cfg(target_os = "macos")]
+mod private_roots;
 pub mod landlock;
 mod manager;
 pub mod policy_transforms;

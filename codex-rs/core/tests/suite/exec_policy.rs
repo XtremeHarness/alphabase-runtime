@@ -296,7 +296,7 @@ async fn granular_complex_forced_rm_denial_explains_why_the_command_was_rejected
         .and_then(Value::as_str)
         .expect("function call output should include a string output payload");
     assert!(
-        output.contains("rm -f style commands are not permitted. Use a safer approach"),
+        output.contains("rm -f style commands are permitted only for targets named literally inside the workspace or a temporary directory. Name the target that way, or use a safer approach"),
         "unexpected output: {output}"
     );
 

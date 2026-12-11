@@ -476,6 +476,22 @@ impl ExecCommandHandler {
                     hook_command: Some(hook_command),
                 }))
             }
+            // A working directory removed while the session runs makes every
+            // launch fail with a bare "No such file or directory", which reads
+            // as a broken shell. Say what is actually gone.
+            Err(_)
+                if native_cwd
+                    .as_ref()
+                    .is_some_and(|dir| !dir.as_path().is_dir()) =>
+            {
+                Err(FunctionCallError::RespondToModel(format!(
+                    "exec_command failed for `{command_for_display}`: the working directory {} no longer exists. Something removed it after this session started; commands cannot run there until it is recreated. Run them in another existing directory (set `workdir`), or recreate it.",
+                    native_cwd
+                        .as_ref()
+                        .map(|dir| dir.as_path().display().to_string())
+                        .unwrap_or_default()
+                )))
+            }
             Err(err) => Err(FunctionCallError::RespondToModel(format!(
                 "exec_command failed for `{command_for_display}`: {err:?}"
             ))),

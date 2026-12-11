@@ -525,6 +525,7 @@ fn evaluate_intercepted_exec_policy(
                 windows_sandbox_level,
                 sandbox_permissions,
                 command_origin: crate::exec_policy::ExecPolicyCommandOrigin::Generic,
+                forced_rm_scope: None,
             },
         )
     };

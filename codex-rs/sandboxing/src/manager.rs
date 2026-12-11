@@ -431,6 +431,17 @@ impl SandboxManager {
                         SandboxTransformError::EnvironmentNetworkProxy(message)
                     }
                 })?;
+                // The host's own private directories, when it names them.
+                if let Some(roots) = crate::private_roots::configured() {
+                    let writable: Vec<std::path::PathBuf> = file_system_sandbox_policy
+                        .get_writable_roots_with_cwd_preserving_mutable_paths(
+                            pending.native_sandbox_policy_cwd.as_path(),
+                        )
+                        .into_iter()
+                        .map(|root| root.root.as_path().to_path_buf())
+                        .collect();
+                    crate::private_roots::extend_profile(&mut args, roots, &writable);
+                }
                 let mut full_command = Vec::with_capacity(1 + args.len());
                 full_command.push(MACOS_PATH_TO_SEATBELT_EXECUTABLE.to_string());
                 full_command.append(&mut args);

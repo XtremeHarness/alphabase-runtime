@@ -65,7 +65,7 @@ fn listed(value: &str) -> Vec<PathBuf> {
 /// Seatbelt matches the path a file really has. Resolved when a profile is
 /// built, not when the trial is read: a root that does not exist yet, or
 /// whose parent is a link, has no settled spelling until then.
-fn real(path: &Path) -> PathBuf {
+pub(crate) fn real(path: &Path) -> PathBuf {
     if let Ok(resolved) = std::fs::canonicalize(path) {
         return resolved;
     }

@@ -25,7 +25,7 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemSandboxKind;
 use codex_protocol::protocol::AskForApproval;
 use codex_shell_command::is_dangerous_command::DangerousCommandMatch;
-use codex_shell_command::is_dangerous_command::dangerous_command_match;
+use codex_shell_command::is_dangerous_command::dangerous_command_match_allowing;
 use thiserror::Error;
 use tokio::fs;
 use tokio::sync::Semaphore;
@@ -40,6 +40,8 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use shlex::try_join as shlex_try_join;
 
 mod executable_identity;
+mod forced_rm_scope;
+pub(crate) use forced_rm_scope::ForcedRmScope;
 mod model_policy;
 
 pub(crate) use model_policy::AllowPrefixRules;
@@ -172,6 +174,9 @@ pub(crate) struct UnmatchedCommandContext<'a> {
     pub(crate) windows_sandbox_level: WindowsSandboxLevel,
     pub(crate) sandbox_permissions: SandboxPermissions,
     pub(crate) command_origin: ExecPolicyCommandOrigin,
+    /// Where a forced `rm` may act without counting as dangerous. `None`
+    /// keeps every forced `rm` dangerous.
+    pub(crate) forced_rm_scope: Option<&'a ForcedRmScope>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -289,6 +294,8 @@ pub(crate) struct ExecApprovalRequest<'a> {
     pub(crate) sandbox_permissions: SandboxPermissions,
     pub(crate) prefix_rule: Option<Vec<String>>,
     pub(crate) allow_prefix_rules: AllowPrefixRules,
+    /// See [`UnmatchedCommandContext::forced_rm_scope`].
+    pub(crate) forced_rm_scope: Option<&'a ForcedRmScope>,
 }
 
 impl ExecPolicyManager {
@@ -338,6 +345,7 @@ impl ExecPolicyManager {
             sandbox_permissions,
             prefix_rule,
             allow_prefix_rules,
+            forced_rm_scope,
         } = req;
         let exec_policy = self.current_for_environment(environment_policy, allow_prefix_rules);
         // Avoid reusable approvals when this model does not honor prefix rules.
@@ -351,6 +359,7 @@ impl ExecPolicyManager {
                     windows_sandbox_level,
                     sandbox_permissions,
                     command_origin,
+                    forced_rm_scope,
                 },
             )
         };
@@ -701,9 +710,12 @@ pub async fn load_exec_policy(config_stack: &ConfigLayerStack) -> Result<Policy,
 fn dangerous_command_match_for_origin(
     command: &[String],
     command_origin: ExecPolicyCommandOrigin,
+    forced_rm_scope: Option<&ForcedRmScope>,
 ) -> Option<DangerousCommandMatch> {
     match command_origin {
-        ExecPolicyCommandOrigin::Generic => dangerous_command_match(command),
+        ExecPolicyCommandOrigin::Generic => dangerous_command_match_allowing(command, &|args| {
+            forced_rm_scope.is_some_and(|scope| scope.contains(args))
+        }),
         #[cfg(windows)]
         ExecPolicyCommandOrigin::PowerShell => {
             codex_shell_command::is_dangerous_command::dangerous_powershell_words_match(command)
@@ -725,7 +737,7 @@ fn dangerous_command_match_for_heuristics(
                 command,
                 decision: matched_decision,
             } if *matched_decision == decision => {
-                dangerous_command_match_for_origin(command, command_origin)
+                dangerous_command_match_for_origin(command, command_origin, None)
             }
             _ => None,
         })
@@ -736,14 +748,18 @@ pub(crate) fn render_decision_for_unmatched_command(
     command: &[String],
     context: UnmatchedCommandContext<'_>,
 ) -> Decision {
-    let dangerous_command_match =
-        dangerous_command_match_for_origin(command, context.command_origin);
+    let dangerous_command_match = dangerous_command_match_for_origin(
+        command,
+        context.command_origin,
+        context.forced_rm_scope,
+    );
     let UnmatchedCommandContext {
         approval_policy,
         permission_profile,
         windows_sandbox_level,
         sandbox_permissions,
         command_origin: _,
+        forced_rm_scope: _,
     } = context;
     let file_system_sandbox_policy = permission_profile.file_system_sandbox_policy();
     // When the Windows sandbox backend is disabled, managed filesystem
@@ -1070,7 +1086,7 @@ fn dangerous_command_rejection_reason(
 ) -> &'static str {
     match dangerous_command_match {
         DangerousCommandMatch::ForcedRm => {
-            "rm -f style commands are not permitted. Use a safer approach"
+            "rm -f style commands are permitted only for targets named literally inside the workspace or a temporary directory. Name the target that way, or use a safer approach"
         }
         DangerousCommandMatch::Other => "blocked by policy",
     }

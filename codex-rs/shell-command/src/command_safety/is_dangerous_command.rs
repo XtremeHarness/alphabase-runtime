@@ -17,27 +17,39 @@ const MAX_DANGEROUS_COMMAND_WRAPPER_DEPTH: usize = 8;
 
 /// Returns the dangerous-command rule matched by an already-tokenized command.
 pub fn dangerous_command_match(command: &[String]) -> Option<DangerousCommandMatch> {
-    dangerous_command_match_with_depth(command, /*wrapper_depth*/ 0)
+    dangerous_command_match_allowing(command, &|_| false)
+}
+
+/// [`dangerous_command_match`], except that a forced `rm` whose arguments
+/// `forced_rm_allowed` accepts is not a match. Every forced `rm` in the
+/// command, at any depth, must be accepted for the command to pass.
+pub fn dangerous_command_match_allowing(
+    command: &[String],
+    forced_rm_allowed: &dyn Fn(&[String]) -> bool,
+) -> Option<DangerousCommandMatch> {
+    dangerous_command_match_with_depth(command, /*wrapper_depth*/ 0, forced_rm_allowed)
 }
 
 fn dangerous_command_match_with_depth(
     command: &[String],
     wrapper_depth: usize,
+    allowed: &dyn Fn(&[String]) -> bool,
 ) -> Option<DangerousCommandMatch> {
     if wrapper_depth > MAX_DANGEROUS_COMMAND_WRAPPER_DEPTH {
         return Some(DangerousCommandMatch::Other);
     }
 
-    if let Some(dangerous_match) = dangerous_command_match_for_exec(command, wrapper_depth) {
+    if let Some(dangerous_match) = dangerous_command_match_for_exec(command, wrapper_depth, allowed)
+    {
         return Some(dangerous_match);
     }
 
     // Support shell scripts where any literal command might be dangerous,
     // including commands nested in control flow or substitutions.
     if let Some(dangerous_match) = parse_shell_lc_literal_commands(command).and_then(|commands| {
-        commands
-            .iter()
-            .find_map(|command| dangerous_command_match_with_depth(command, wrapper_depth + 1))
+        commands.iter().find_map(|command| {
+            dangerous_command_match_with_depth(command, wrapper_depth + 1, allowed)
+        })
     }) {
         return Some(dangerous_match);
     }
@@ -96,24 +108,29 @@ pub(crate) fn executable_name_lookup_key(raw: &str) -> Option<String> {
 fn dangerous_command_match_for_exec(
     command: &[String],
     wrapper_depth: usize,
+    allowed: &dyn Fn(&[String]) -> bool,
 ) -> Option<DangerousCommandMatch> {
     let cmd0 = command
         .first()
         .and_then(|command| executable_name_lookup_key(command));
 
     match cmd0.as_deref() {
-        Some("rm") if rm_args_include_force_option(&command[1..]) => {
+        Some("rm") if rm_args_include_force_option(&command[1..]) && !allowed(&command[1..]) => {
             Some(DangerousCommandMatch::ForcedRm)
         }
+        Some("rm") => None,
 
-        // For sudo <cmd>, simply check <cmd>.
-        Some("sudo") => dangerous_command_match_with_depth(&command[1..], wrapper_depth + 1),
+        // For sudo <cmd>, simply check <cmd>. A forced rm under sudo is never
+        // judged by its targets: it can reach what the user cannot.
+        Some("sudo") => {
+            dangerous_command_match_with_depth(&command[1..], wrapper_depth + 1, &|_| false)
+        }
 
         // Skip environment assignments before checking the command run by env.
-        Some("env") => dangerous_command_match_for_env(command, wrapper_depth),
+        Some("env") => dangerous_command_match_for_env(command, wrapper_depth, allowed),
 
         // A trap action is shell source stored in the first operand.
-        Some("trap") => dangerous_command_match_for_trap(command, wrapper_depth),
+        Some("trap") => dangerous_command_match_for_trap(command, wrapper_depth, allowed),
 
         // ── anything else ─────────────────────────────────────────────────
         _ => None,
@@ -123,6 +140,7 @@ fn dangerous_command_match_for_exec(
 fn dangerous_command_match_for_env(
     command: &[String],
     wrapper_depth: usize,
+    allowed: &dyn Fn(&[String]) -> bool,
 ) -> Option<DangerousCommandMatch> {
     let mut command_index = 1;
     while let Some(argument) = command.get(command_index) {
@@ -140,12 +158,13 @@ fn dangerous_command_match_for_env(
         }
         break;
     }
-    dangerous_command_match_with_depth(&command[command_index..], wrapper_depth + 1)
+    dangerous_command_match_with_depth(&command[command_index..], wrapper_depth + 1, allowed)
 }
 
 fn dangerous_command_match_for_trap(
     command: &[String],
     wrapper_depth: usize,
+    allowed: &dyn Fn(&[String]) -> bool,
 ) -> Option<DangerousCommandMatch> {
     let mut action_index = 1;
     if command
@@ -158,7 +177,7 @@ fn dangerous_command_match_for_trap(
         .get(action_index)
         .filter(|action| !action.starts_with('-'))?;
     let shell_command = vec!["sh".to_string(), "-c".to_string(), action.clone()];
-    dangerous_command_match_with_depth(&shell_command, wrapper_depth + 1)
+    dangerous_command_match_with_depth(&shell_command, wrapper_depth + 1, allowed)
 }
 
 fn rm_args_include_force_option(args: &[String]) -> bool {
@@ -179,6 +198,40 @@ mod tests {
 
     fn vec_str(items: &[&str]) -> Vec<String> {
         items.iter().map(std::string::ToString::to_string).collect()
+    }
+
+    #[test]
+    fn a_forced_rm_is_judged_by_its_targets_when_asked_and_never_under_sudo() {
+        let only_tmp = |args: &[String]| {
+            args.iter()
+                .all(|arg| arg.starts_with('-') || arg.starts_with("/tmp/"))
+        };
+        for (command, expected) in [
+            (vec_str(&["rm", "-rf", "/tmp/example"]), None),
+            (
+                vec_str(&["rm", "-rf", "/etc"]),
+                Some(DangerousCommandMatch::ForcedRm),
+            ),
+            (
+                vec_str(&["bash", "-lc", "rm -rf /tmp/a && rm -rf /tmp/b"]),
+                None,
+            ),
+            (
+                vec_str(&["bash", "-lc", "rm -rf /tmp/a; rm -rf /home"]),
+                Some(DangerousCommandMatch::ForcedRm),
+            ),
+            (
+                vec_str(&["sudo", "rm", "-rf", "/tmp/example"]),
+                Some(DangerousCommandMatch::ForcedRm),
+            ),
+            (vec_str(&["env", "A=1", "rm", "-rf", "/tmp/example"]), None),
+        ] {
+            assert_eq!(
+                dangerous_command_match_allowing(&command, &only_tmp),
+                expected,
+                "{command:?}"
+            );
+        }
     }
 
     #[test]

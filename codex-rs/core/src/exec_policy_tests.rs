@@ -1179,6 +1179,7 @@ fn unmatched_granular_policy_still_prompts_for_restricted_sandbox_escalation() {
                 windows_sandbox_level: WindowsSandboxLevel::Disabled,
                 sandbox_permissions: SandboxPermissions::RequireEscalated,
                 command_origin: ExecPolicyCommandOrigin::Generic,
+                forced_rm_scope: None,
             },
         )
     );
@@ -1198,6 +1199,7 @@ fn unmatched_on_request_uses_permission_profile_file_system_policy_for_escalatio
                 windows_sandbox_level: WindowsSandboxLevel::Disabled,
                 sandbox_permissions: SandboxPermissions::RequireEscalated,
                 command_origin: ExecPolicyCommandOrigin::Generic,
+                forced_rm_scope: None,
             },
         )
     );
@@ -1217,6 +1219,7 @@ fn known_safe_on_request_still_prompts_for_restricted_sandbox_escalation() {
                 windows_sandbox_level: WindowsSandboxLevel::RestrictedToken,
                 sandbox_permissions: SandboxPermissions::RequireEscalated,
                 command_origin: ExecPolicyCommandOrigin::Generic,
+                forced_rm_scope: None,
             },
         )
     );
@@ -1417,7 +1420,7 @@ fn forced_rm_rejected_prompt_reason_does_not_repeat_command() {
             REJECT_SANDBOX_APPROVAL_REASON,
             Some(DangerousCommandMatch::ForcedRm),
         ),
-        "rm -f style commands are not permitted. Use a safer approach"
+        "rm -f style commands are permitted only for targets named literally inside the workspace or a temporary directory. Name the target that way, or use a safer approach"
     );
 }
 
@@ -1451,6 +1454,7 @@ async fn mixed_rule_and_sandbox_prompt_prioritizes_rule_for_rejection_decision()
             sandbox_permissions: SandboxPermissions::RequireEscalated,
             prefix_rule: None,
             allow_prefix_rules: AllowPrefixRules::Honor,
+            forced_rm_scope: None,
         })
         .await;
 
@@ -1490,6 +1494,7 @@ async fn forced_rm_preserves_rule_rejection_when_granular_rules_are_disabled() {
             sandbox_permissions: SandboxPermissions::RequireEscalated,
             prefix_rule: None,
             allow_prefix_rules: AllowPrefixRules::Honor,
+            forced_rm_scope: None,
         })
         .await;
 
@@ -1516,6 +1521,7 @@ async fn exec_approval_requirement_falls_back_to_heuristics() {
             sandbox_permissions: SandboxPermissions::UseDefault,
             prefix_rule: None,
             allow_prefix_rules: AllowPrefixRules::Honor,
+            forced_rm_scope: None,
         })
         .await;
 
@@ -1543,6 +1549,7 @@ async fn empty_bash_lc_script_falls_back_to_original_command() {
             sandbox_permissions: SandboxPermissions::UseDefault,
             prefix_rule: None,
             allow_prefix_rules: AllowPrefixRules::Honor,
+            forced_rm_scope: None,
         })
         .await;
 
@@ -1574,6 +1581,7 @@ async fn whitespace_bash_lc_script_falls_back_to_original_command() {
             sandbox_permissions: SandboxPermissions::UseDefault,
             prefix_rule: None,
             allow_prefix_rules: AllowPrefixRules::Honor,
+            forced_rm_scope: None,
         })
         .await;
 
@@ -1605,6 +1613,7 @@ async fn request_rule_uses_prefix_rule() {
             sandbox_permissions: SandboxPermissions::RequireEscalated,
             prefix_rule: Some(vec!["cargo".to_string(), "install".to_string()]),
             allow_prefix_rules: AllowPrefixRules::Honor,
+            forced_rm_scope: None,
         })
         .await;
 
@@ -1639,6 +1648,7 @@ async fn request_rule_falls_back_when_prefix_rule_does_not_approve_all_commands(
             sandbox_permissions: SandboxPermissions::RequireEscalated,
             prefix_rule: Some(vec!["cargo".to_string(), "install".to_string()]),
             allow_prefix_rules: AllowPrefixRules::Honor,
+            forced_rm_scope: None,
         })
         .await;
 
@@ -1680,6 +1690,7 @@ async fn heuristics_apply_when_other_commands_match_policy() {
                 sandbox_permissions: SandboxPermissions::UseDefault,
                 prefix_rule: None,
                 allow_prefix_rules: AllowPrefixRules::Honor,
+                forced_rm_scope: None,
             })
             .await,
         ExecApprovalRequirement::NeedsApproval {
@@ -2160,6 +2171,7 @@ async fn forced_rm_requires_approval_or_specific_rejection_on_all_platforms() {
                 sandbox_permissions: permissions,
                 prefix_rule: None,
                 allow_prefix_rules: AllowPrefixRules::Honor,
+                forced_rm_scope: None,
             })
             .await,
         r#"On all platforms, a forbidden command should require approval
@@ -2170,7 +2182,7 @@ async fn forced_rm_requires_approval_or_specific_rejection_on_all_platforms() {
     // AskForApproval::Never.
     assert_eq!(
         ExecApprovalRequirement::Forbidden {
-            reason: "`rm -rf /important/data` rejected: rm -f style commands are not permitted. Use a safer approach"
+            reason: "`rm -rf /important/data` rejected: rm -f style commands are permitted only for targets named literally inside the workspace or a temporary directory. Name the target that way, or use a safer approach"
                 .to_string(),
         },
         policy
@@ -2183,6 +2195,7 @@ async fn forced_rm_requires_approval_or_specific_rejection_on_all_platforms() {
                 sandbox_permissions: permissions,
                 prefix_rule: None,
                 allow_prefix_rules: AllowPrefixRules::Honor,
+                forced_rm_scope: None,
             })
             .await,
         r#"On all platforms, a forbidden command should require approval
@@ -2243,6 +2256,7 @@ async fn verify_approval_requirement_for_unsafe_powershell_command() {
                 sandbox_permissions: permissions,
                 prefix_rule: None,
                 allow_prefix_rules: AllowPrefixRules::Honor,
+                forced_rm_scope: None,
             })
             .await,
         "{pwsh_approval_reason}"
@@ -2264,7 +2278,7 @@ async fn dangerous_command_forbidden_when_sandbox_is_explicitly_disabled() {
             prefix_rule: None,
         },
         ExecApprovalRequirement::Forbidden {
-            reason: "`rm -rf /tmp/nonexistent` rejected: rm -f style commands are not permitted. Use a safer approach"
+            reason: "`rm -rf /tmp/nonexistent` rejected: rm -f style commands are permitted only for targets named literally inside the workspace or a temporary directory. Name the target that way, or use a safer approach"
                 .to_string(),
         },
     )
@@ -2337,6 +2351,7 @@ async fn exec_approval_requirement_for_command(
             sandbox_permissions,
             prefix_rule,
             allow_prefix_rules: AllowPrefixRules::Honor,
+            forced_rm_scope: None,
         })
         .await
 }
@@ -2503,4 +2518,71 @@ async fn exec_policy_warnings_ignore_untrusted_project_rules_without_config_toml
     }
 
     Ok(())
+}
+
+/// Full access (no sandbox, no prompts): a forced rm inside the workspace or a
+/// temporary directory runs; one that reaches outside is still refused, and a
+/// script is refused when any of its forced rms reaches outside.
+#[tokio::test]
+async fn forced_rm_runs_in_full_access_only_when_every_target_is_contained() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let workspace = workspace.path().join("project");
+    std::fs::create_dir_all(&workspace).expect("mkdir");
+    let manager = ExecPolicyManager::default();
+    let decide = |command: Vec<String>| {
+        let manager = &manager;
+        let workspace = workspace.clone();
+        async move {
+            let scope = ForcedRmScope::with_temporary(
+                vec![workspace.clone()],
+                vec![PathBuf::from("/tmp")],
+                workspace,
+                &command,
+            );
+            manager
+                .create_exec_approval_requirement_for_command(ExecApprovalRequest {
+                    command: &command,
+                    approval_policy: AskForApproval::Never,
+                    permission_profile: PermissionProfile::Disabled,
+                    environment_policy: None,
+                    windows_sandbox_level: WindowsSandboxLevel::Disabled,
+                    sandbox_permissions: SandboxPermissions::UseDefault,
+                    prefix_rule: None,
+                    allow_prefix_rules: AllowPrefixRules::Honor,
+                    forced_rm_scope: Some(&scope),
+                })
+                .await
+        }
+    };
+    for command in [
+        vec_str(&["rm", "-rf", "/tmp/calc_mut"]),
+        vec_str(&["/bin/zsh", "-lc", "rm -rf build && mkdir build"]),
+        vec_str(&[
+            "/bin/zsh",
+            "-lc",
+            "cd /private/tmp/x && rm -rf /tmp/calc_mut && mkdir -p /tmp/calc_mut",
+        ]),
+    ] {
+        assert!(
+            matches!(
+                decide(command.clone()).await,
+                ExecApprovalRequirement::Skip { .. }
+            ),
+            "{command:?}"
+        );
+    }
+    for command in [
+        vec_str(&["rm", "-rf", "/etc"]),
+        vec_str(&["/bin/zsh", "-lc", "rm -rf /tmp/a; rm -rf \"$HOME\""]),
+        vec_str(&["/bin/zsh", "-lc", "cd / && rm -rf build"]),
+        vec_str(&["sudo", "rm", "-rf", "/tmp/calc_mut"]),
+    ] {
+        assert!(
+            matches!(
+                decide(command.clone()).await,
+                ExecApprovalRequirement::Forbidden { .. }
+            ),
+            "{command:?}"
+        );
+    }
 }
