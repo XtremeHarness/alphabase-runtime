@@ -116,8 +116,35 @@ impl ForcedRmScope {
         {
             return false;
         }
-        let Some(resolved) = resolve_target(if globbed { &fixed } else { &path }) else {
-            return false;
+        // `rm` removes a link it is given, not what the link points to, so a
+        // plain target is judged by its own location. A glob expands inside
+        // the directory its prefix points to, and a target ending in `/` or
+        // `/.` names that directory too: both follow links all the way.
+        let follows = globbed
+            || target.ends_with('/')
+            || target.ends_with("/.")
+            || target == "."
+            || target.ends_with("/..")
+            || target == "..";
+        let resolved = if follows {
+            let full = if globbed { &fixed } else { &path };
+            if full
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            {
+                // Resolved by the filesystem only when the path exists.
+                match std::fs::canonicalize(full) {
+                    Ok(resolved) => resolved,
+                    Err(_) => return false,
+                }
+            } else {
+                real(full)
+            }
+        } else {
+            let Some(resolved) = resolve_target(&path) else {
+                return false;
+            };
+            resolved
         };
         if self
             .workspaces

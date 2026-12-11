@@ -88,6 +88,11 @@ fn anything_else_stays_dangerous() {
     }
     assert!(in_tmp.contains(&words(&["-rf", "/tmp/forced-rm-scope-ws/build"])));
     assert!(in_tmp.contains(&words(&["-rf", "/tmp/elsewhere"])));
+    // Through a link that leaves the workspace, a trailing slash or a glob
+    // reaches what the link points to.
+    for target in ["link/", "link/.", "link/*", "link/inner/", "./link/"] {
+        assert!(!s.contains(&words(&["-rf", target])), "{target}");
+    }
     // The link itself is inside the workspace, and rm removes the link.
     assert!(s.contains(&words(&["-f", "link"])));
 }
