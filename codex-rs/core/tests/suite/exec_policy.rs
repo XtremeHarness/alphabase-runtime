@@ -1043,3 +1043,108 @@ async fn unified_exec_whitespace_script_with_collaboration_mode_does_not_panic()
 
     Ok(())
 }
+
+/// Runs one `exec_command` call in full access (no sandbox, no approvals) and
+/// returns what the model was told.
+async fn full_access_exec_output(
+    cmd: &str,
+    workdir: Option<&str>,
+) -> Result<(String, std::path::PathBuf)> {
+    let server = start_mock_server().await;
+    let mut builder = test_codex();
+    let test = builder.build_with_auto_env(&server).await?;
+    let call_id = "full-access-exec";
+    let mut args = json!({ "cmd": cmd, "yield_time_ms": 5_000 });
+    if let Some(workdir) = workdir {
+        args["workdir"] = json!(workdir);
+    }
+    mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-full-access-1"),
+            ev_function_call(call_id, "exec_command", &serde_json::to_string(&args)?),
+            ev_completed("resp-full-access-1"),
+        ]),
+    )
+    .await;
+    let results_mock = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("msg-full-access", "done"),
+            ev_completed("resp-full-access-2"),
+        ]),
+    )
+    .await;
+    submit_user_turn(
+        &test,
+        "run it",
+        AskForApproval::Never,
+        PermissionProfile::Disabled,
+        /*collaboration_mode*/ None,
+    )
+    .await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let output_item = results_mock.single_request().function_call_output(call_id);
+    let output = output_item
+        .get("output")
+        .and_then(Value::as_str)
+        .expect("function call output should include a string output payload")
+        .to_string();
+    Ok((output, test.config.cwd.to_path_buf()))
+}
+
+#[tokio::test]
+async fn full_access_forced_rm_cleans_the_workspace_and_temporary_directories() -> Result<()> {
+    skip_if_target_windows!(Ok(()), "uses a POSIX shell command fixture");
+    let scratch = format!("/tmp/forced-rm-suite-{}", std::process::id());
+    let (output, cwd) = full_access_exec_output(
+        &format!(
+            "mkdir -p build/x {scratch}/y && rm -rf build && rm -rf {scratch} && echo removed-both"
+        ),
+        None,
+    )
+    .await?;
+    assert!(
+        output.contains("removed-both"),
+        "unexpected output: {output}"
+    );
+    assert!(!cwd.join("build").exists());
+    assert!(!std::path::Path::new(&scratch).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_access_forced_rm_outside_the_workspace_is_still_refused() -> Result<()> {
+    skip_if_target_windows!(Ok(()), "uses a POSIX shell command fixture");
+    let (output, cwd) = full_access_exec_output(
+        "touch kept && rm -rf build && rm -rf /usr/local/forced-rm-suite-not-here",
+        None,
+    )
+    .await?;
+    assert!(
+        output.contains("rm -f style commands are permitted only for targets named literally inside the workspace or a temporary directory"),
+        "unexpected output: {output}"
+    );
+    assert!(
+        !cwd.join("kept").exists(),
+        "the refused command must not run at all"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_in_a_deleted_working_directory_says_the_directory_is_gone() -> Result<()> {
+    skip_if_target_windows!(Ok(()), "uses a POSIX shell command fixture");
+    let gone = tempfile::tempdir()?;
+    let gone_path = gone.path().join("removed");
+    let (output, _) =
+        full_access_exec_output("echo hi", Some(&gone_path.to_string_lossy())).await?;
+    assert!(
+        output.contains("no longer exists"),
+        "unexpected output: {output}"
+    );
+    Ok(())
+}
